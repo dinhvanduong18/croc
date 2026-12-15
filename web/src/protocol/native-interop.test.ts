@@ -13,7 +13,12 @@ import { ProtocolOperations } from "./operations";
 import vectors from "../../testdata/native-vectors.json";
 import { Pake } from "./pake";
 import { XXH64 } from "./xxh64";
-import { codeComponents, relayIndex, sshCodeComponents } from "../codephrase";
+import {
+  codeComponents,
+  rankRelays,
+  relayIndex,
+  sshCodeComponents,
+} from "../codephrase";
 
 let process: ChildProcessWithoutNullStreams;
 let directory: string;
@@ -317,6 +322,15 @@ describe("Go ↔ native protocol", () => {
         expect(await relayIndex(code, count)).toEqual(
           await oracle("relay", { Code: code, Count: count }),
         );
+      const relayPool = [
+        "1.getcroc.com:9009",
+        "2.getcroc.com:9009",
+        "3.getcroc.com:9009",
+        "4.getcroc.com:9009",
+      ];
+      expect(await rankRelays(code, relayPool)).toEqual(
+        await oracle("rankRelays", { Code: code, Relays: relayPool }),
+      );
     }
     const code = "apple-yo-yo-zebra-apple-yo-yo-zebra";
     expect(await sshCodeComponents(code)).toEqual(

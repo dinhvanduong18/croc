@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/schollz/croc/v11/src/comm"
+	"github.com/schollz/croc/v11/src/tcp"
 )
 
 func TestRaceRelayTCPUsesFirstReachableAddress(t *testing.T) {
@@ -202,5 +203,105 @@ func TestRelayControlCancellationClosesPendingHandshake(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("canceled relay handshake remained blocked")
+	}
+}
+
+func startTestRelayPair(t *testing.T, ctx context.Context, password string) (controlAddr string) {
+	t.Helper()
+	controlListener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataListener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		controlListener.Close()
+		t.Fatal(err)
+	}
+	_, dataPort, err := net.SplitHostPort(dataListener.Addr().String())
+	if err != nil {
+		controlListener.Close()
+		dataListener.Close()
+		t.Fatal(err)
+	}
+	go func() {
+		_ = tcp.RunWithListener(dataListener, password, tcp.WithCtx(ctx), tcp.WithLogLevel("error"))
+	}()
+	go func() {
+		_ = tcp.RunWithListener(controlListener, password, tcp.WithCtx(ctx), tcp.WithLogLevel("error"), tcp.WithBanner(dataPort))
+	}()
+	return controlListener.Addr().String()
+}
+
+func closedLocalAddr(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	_ = l.Close()
+	return addr
+}
+
+func TestOrderedRelayControlFailoverOnDeadPrimary(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	deadAddr := closedLocalAddr(t)
+	liveAddr := startTestRelayPair(t, ctx, "pass123")
+
+	client := &Client{
+		Options: Options{
+			RelayPassword: "pass123",
+			RoomName:      "ordered-failover-room",
+			RelayPool:     []string{deadAddr, liveAddr},
+		},
+		orderedDialTimeoutOverride: 300 * time.Millisecond,
+	}
+	route, err := client.connectRelayControlContext(ctx, client.controlRelayCandidates()...)
+	if err != nil {
+		t.Fatalf("expected failover to live relay, got: %v", err)
+	}
+	defer route.connection.Close()
+	if route.address != liveAddr {
+		t.Fatalf("selected %q, want %q", route.address, liveAddr)
+	}
+}
+
+func TestOrderedRelayControlFailoverWhenPrimaryDropsHandshake(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	badListener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer badListener.Close()
+	go func() {
+		for {
+			conn, acceptErr := badListener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	liveAddr := startTestRelayPair(t, ctx, "pass123")
+	client := &Client{
+		Options: Options{
+			RelayPassword: "pass123",
+			RoomName:      "ordered-bad-handshake-room",
+			RelayPool:     []string{badListener.Addr().String(), liveAddr},
+		},
+		orderedDialTimeoutOverride: 300 * time.Millisecond,
+	}
+	route, err := client.connectRelayControlContext(ctx, client.controlRelayCandidates()...)
+	if err != nil {
+		t.Fatalf("expected failover to live relay, got: %v", err)
+	}
+	defer route.connection.Close()
+	if route.address != liveAddr {
+		t.Fatalf("selected %q, want %q", route.address, liveAddr)
 	}
 }

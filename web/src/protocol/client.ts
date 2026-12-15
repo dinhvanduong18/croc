@@ -24,12 +24,11 @@ import {
 } from "./bytes";
 import { CrocSocket } from "./transport";
 import {
+  connectRankedRelay,
   connectRelay,
-  controlPort,
   isRelayConnectionError,
   measureRelayLatency,
   receiveControl,
-  relayAddress,
   sendControl,
 } from "./relay";
 import { normalizeOutgoingFileName, validateSenderInfo } from "./metadata";
@@ -408,10 +407,11 @@ export async function sendFiles(options: {
   }
   const totalSize = files.reduce((total, file) => total + file.size, 0);
   const { room, passphrase } = await engine.codeComponents(secret);
-  const relayIndex = await engine.relayIndex(
+  const rankedRelays = await engine.rankedRelayIndices(
     secret,
-    settings.relayAddresses.length,
+    settings.relayAddresses,
   );
+  let relayIndex = rankedRelays[0];
   let control: CrocSocket | undefined;
   let data: CrocSocket[] = [];
   let key: Uint8Array | undefined;
@@ -419,13 +419,14 @@ export async function sendFiles(options: {
   let pakeHandle: number | undefined;
   try {
     callbacks.onStatus?.("Connecting to relay…");
-    const relay = await connectRelay(
+    const connected = await connectRankedRelay(
       settings,
       room,
-      controlPort(relayAddress(settings, relayIndex)),
-      relayIndex,
+      rankedRelays,
       signal,
     );
+    const relay = connected.relay;
+    relayIndex = connected.relayIndex;
     control = relay.socket;
     callbacks.onStatus?.("Waiting for recipient…");
     await waitForHandshake(control, room, passphrase, signal);
@@ -860,10 +861,11 @@ export async function receiveFiles(options: {
   const engine = protocolEngine();
   validateSecret(secret);
   const { room, passphrase } = await engine.codeComponents(secret);
-  const relayIndex = await engine.relayIndex(
+  const rankedRelays = await engine.rankedRelayIndices(
     secret,
-    settings.relayAddresses.length,
+    settings.relayAddresses,
   );
+  let relayIndex = rankedRelays[0];
   let control: CrocSocket | undefined;
   let data: CrocSocket[] = [];
   let key: Uint8Array | undefined;
@@ -872,13 +874,14 @@ export async function receiveFiles(options: {
   let receiver: DataReceiver | undefined;
   try {
     callbacks.onStatus?.("Connecting to relay…");
-    const relay = await connectRelay(
+    const connected = await connectRankedRelay(
       settings,
       room,
-      controlPort(relayAddress(settings, relayIndex)),
-      relayIndex,
+      rankedRelays,
       signal,
     );
+    const relay = connected.relay;
+    relayIndex = connected.relayIndex;
     control = relay.socket;
     callbacks.onStatus?.("Waiting for sender…");
     await control.send(HANDSHAKE);

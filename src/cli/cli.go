@@ -213,7 +213,8 @@ func newApp() *cli.App {
 		&cli.StringFlag{Name: "multicast", Value: "239.255.255.250", Usage: "multicast address to use for local discovery"},
 		&cli.StringFlag{Name: "curve", Value: "p256", Usage: "choose an encryption curve (" + strings.Join(pake.AvailableCurves(), ", ") + ")"},
 		&cli.StringFlag{Name: "ip", Value: "", Usage: "set sender ip if known e.g. 10.0.0.1:9009, [::1]:9009"},
-		&cli.StringFlag{Name: "relay", Value: models.DEFAULT_RELAY, Usage: "address of the relay", EnvVars: []string{"CROC_RELAY"}},
+		&cli.StringFlag{Name: "relay", Value: models.DEFAULT_RELAY, Usage: "address of the relay (or comma-separated relay addresses)", EnvVars: []string{"CROC_RELAY"}},
+		&cli.StringFlag{Name: "relays", Usage: "comma-separated list of relay addresses", EnvVars: []string{"CROC_RELAYS"}},
 		&cli.StringFlag{Name: "relay6", Value: models.DEFAULT_RELAY6, Usage: "ipv6 address of the relay", EnvVars: []string{"CROC_RELAY6"}},
 		&cli.StringFlag{Name: "out", Value: ".", Usage: "specify an output folder to receive the file"},
 		&cli.StringFlag{Name: "pass", Value: models.DEFAULT_PASSPHRASE, Usage: "password for the relay", EnvVars: []string{"CROC_PASS"}},
@@ -406,11 +407,59 @@ func resolveSendSharedSecret(sharedSecret, envSecret string) string {
 
 func usesPublicRelay(c *cli.Context, options croc.Options) bool {
 	return !c.IsSet("relay") &&
+		!c.IsSet("relays") &&
 		!c.IsSet("relay6") &&
 		!options.OnlyLocal &&
 		options.IP == "" &&
+		len(options.RelayPool) == 0 &&
 		options.RelayAddress == models.DEFAULT_RELAY &&
 		options.RelayAddress6 == models.DEFAULT_RELAY6
+}
+
+func resolveCLIRelayOptions(c *cli.Context, options *croc.Options) error {
+	if c.IsSet("relay") {
+		raw := strings.TrimSpace(c.String("relay"))
+		if strings.Contains(raw, ",") {
+			pool, err := publicrelay.ParseRelayList(raw)
+			if err != nil {
+				return fmt.Errorf("invalid --relay list: %w", err)
+			}
+			if len(pool) == 0 {
+				return errors.New("--relay list cannot be empty")
+			}
+			options.RelayPool = pool
+			options.RelayAddress = pool[0]
+			options.RelayAddress6 = ""
+			return nil
+		}
+		options.RelayPool = nil
+		options.RelayAddress = raw
+		if options.RelayAddress != models.DEFAULT_RELAY {
+			options.RelayAddress6 = ""
+		} else if options.RelayAddress6 != models.DEFAULT_RELAY6 {
+			options.RelayAddress = ""
+		}
+		return nil
+	}
+	if c.IsSet("relays") {
+		pool, err := publicrelay.ParseRelayList(c.String("relays"))
+		if err != nil {
+			return fmt.Errorf("invalid --relays list: %w", err)
+		}
+		if len(pool) == 0 {
+			return errors.New("--relays list cannot be empty")
+		}
+		options.RelayPool = pool
+		options.RelayAddress = pool[0]
+		options.RelayAddress6 = ""
+		return nil
+	}
+	if options.RelayAddress != models.DEFAULT_RELAY {
+		options.RelayAddress6 = ""
+	} else if options.RelayAddress6 != models.DEFAULT_RELAY6 {
+		options.RelayAddress = ""
+	}
+	return nil
 }
 
 func assignPublicRelay(options *croc.Options, relayIndex int) error {
@@ -418,6 +467,17 @@ func assignPublicRelay(options *croc.Options, relayIndex int) error {
 	if relayIndex < 0 || relayIndex >= len(relays) {
 		return codephrase.ErrInvalidRelayIndex
 	}
+	if options.SharedSecret != "" {
+		return assignPublicRelayForCode(options)
+	}
+	ordered := make([]string, 0, len(relays))
+	ordered = append(ordered, relays[relayIndex])
+	for i, address := range relays {
+		if i != relayIndex {
+			ordered = append(ordered, address)
+		}
+	}
+	options.RelayPool = ordered
 	options.RelayAddress = relays[relayIndex]
 	options.RelayAddress6 = ""
 	options.PublicRelay = true
@@ -427,12 +487,31 @@ func assignPublicRelay(options *croc.Options, relayIndex int) error {
 
 func assignPublicRelayForCode(options *croc.Options) error {
 	relays := publicrelay.Relays()
-	relayIndex, err := codephrase.RelayIndex(options.SharedSecret, len(relays))
+	ranked, err := codephrase.RankRelays(options.SharedSecret, relays)
 	if err != nil {
 		return err
 	}
-	log.Debugf("code maps to public relay index %d", relayIndex)
-	return assignPublicRelay(options, relayIndex)
+	options.RelayPool = ranked
+	options.RelayAddress = ranked[0]
+	options.RelayAddress6 = ""
+	options.PublicRelay = true
+	log.Debugf("code ranked public relays: %v", ranked)
+	return nil
+}
+
+func assignCustomRelayPoolForCode(options *croc.Options) error {
+	if len(options.RelayPool) <= 1 {
+		return nil
+	}
+	ranked, err := codephrase.RankRelays(options.SharedSecret, options.RelayPool)
+	if err != nil {
+		return err
+	}
+	options.RelayPool = ranked
+	options.RelayAddress = ranked[0]
+	options.RelayAddress6 = ""
+	log.Debugf("code ranked custom relays: %v", ranked)
+	return nil
 }
 
 func selectBestPublicRelay(ctx context.Context, probe publicrelay.Probe) (int, error) {
@@ -565,13 +644,18 @@ func applyRememberedSendOptions(c *cli.Context, options *croc.Options, remembere
 	if !c.IsSet("transport") && remembered.Transport != "" {
 		options.Transport = remembered.Transport
 	}
-	if !c.IsSet("relay") && strings.HasPrefix(remembered.RelayAddress, "non-default:") {
+	if !c.IsSet("relay") && !c.IsSet("relays") && strings.HasPrefix(remembered.RelayAddress, "non-default:") {
 		rememberedAddr := strings.TrimPrefix(remembered.RelayAddress, "non-default:")
 		options.RelayAddress = strings.TrimSpace(rememberedAddr)
 	}
 	if !c.IsSet("relay6") && strings.HasPrefix(remembered.RelayAddress6, "non-default:") {
 		rememberedAddr := strings.TrimPrefix(remembered.RelayAddress6, "non-default:")
 		options.RelayAddress6 = strings.TrimSpace(rememberedAddr)
+	}
+	if !c.IsSet("relay") && !c.IsSet("relays") && !c.IsSet("relay6") && len(remembered.RelayPool) > 0 {
+		options.RelayPool = append([]string(nil), remembered.RelayPool...)
+		options.RelayAddress = remembered.RelayPool[0]
+		options.RelayAddress6 = ""
 	}
 }
 
@@ -684,10 +768,8 @@ func send(c *cli.Context) (err error) {
 		NoUpdateCheck:     c.Bool("no-update-check"),
 		Transport:         transport,
 	}
-	if crocOptions.RelayAddress != models.DEFAULT_RELAY {
-		crocOptions.RelayAddress6 = ""
-	} else if crocOptions.RelayAddress6 != models.DEFAULT_RELAY6 {
-		crocOptions.RelayAddress = ""
+	if err = resolveCLIRelayOptions(c, &crocOptions); err != nil {
+		return err
 	}
 	b, errOpen := os.ReadFile(getSendConfigFile(false))
 	if errOpen == nil && !c.Bool("remember") {
@@ -779,9 +861,23 @@ Or you can go back to the classic croc behavior by enabling classic mode:
 			if err != nil {
 				return err
 			}
-			crocOptions.SharedSecret, err = codephrase.GenerateForRelay(relayIndex, len(publicrelay.Relays()))
+			relays := publicrelay.Relays()
+			crocOptions.SharedSecret, err = codephrase.GenerateForRankedRelay(relays[relayIndex], relays)
 			if err == nil {
-				err = assignPublicRelay(&crocOptions, relayIndex)
+				err = assignPublicRelayForCode(&crocOptions)
+			}
+		} else if len(crocOptions.RelayPool) > 1 {
+			bestIndex, _, probeErr := publicrelay.SelectFirst(c.Context, crocOptions.RelayPool, publicrelay.ProbeTimeout, tcp.MeasureServerLatencyContext)
+			if c.Context.Err() != nil {
+				return c.Context.Err()
+			}
+			if probeErr == nil {
+				crocOptions.SharedSecret, err = codephrase.GenerateForRankedRelay(crocOptions.RelayPool[bestIndex], crocOptions.RelayPool)
+			} else {
+				crocOptions.SharedSecret, err = codephrase.Generate()
+			}
+			if err == nil {
+				err = assignCustomRelayPoolForCode(&crocOptions)
 			}
 		} else {
 			crocOptions.SharedSecret, err = codephrase.Generate()
@@ -792,6 +888,10 @@ Or you can go back to the classic croc behavior by enabling classic mode:
 	} else if publicRelayMode {
 		if err = assignPublicRelayForCode(&crocOptions); err != nil {
 			return fmt.Errorf("could not select public relay: %w", err)
+		}
+	} else if len(crocOptions.RelayPool) > 1 {
+		if err = assignCustomRelayPoolForCode(&crocOptions); err != nil {
+			return fmt.Errorf("could not rank custom relays: %w", err)
 		}
 	}
 	minimalFileInfos, emptyFoldersToTransfer, totalNumberFolders, err := croc.GetFilesInfoWithExactExclusionsContext(c.Context, fnames, crocOptions.ZipFolder, crocOptions.GitIgnore, crocOptions.Exclude, crocOptions.ExcludeFile)
@@ -941,6 +1041,22 @@ func writePrivateConfigFile(name string, data []byte) (err error) {
 	return err
 }
 
+func formatRememberedRelayOptions(c *cli.Context, options *croc.Options) {
+	if options.PublicRelay {
+		options.RelayPool = nil
+	}
+	if c.String("relay") != models.DEFAULT_RELAY {
+		options.RelayAddress = "non-default: " + c.String("relay")
+	} else {
+		options.RelayAddress = "default"
+	}
+	if c.String("relay6") != models.DEFAULT_RELAY6 {
+		options.RelayAddress6 = "non-default: " + c.String("relay6")
+	} else {
+		options.RelayAddress6 = "default"
+	}
+}
+
 func saveConfig(c *cli.Context, crocOptions croc.Options) {
 	if c.Bool("remember") {
 		configFile := getSendConfigFile(true)
@@ -950,16 +1066,7 @@ func saveConfig(c *cli.Context, crocOptions croc.Options) {
 		if c.String("code") == "" {
 			crocOptions.SharedSecret = ""
 		}
-		if c.String("relay") != models.DEFAULT_RELAY {
-			crocOptions.RelayAddress = "non-default: " + c.String("relay")
-		} else {
-			crocOptions.RelayAddress = "default"
-		}
-		if c.String("relay6") != models.DEFAULT_RELAY6 {
-			crocOptions.RelayAddress6 = "non-default: " + c.String("relay6")
-		} else {
-			crocOptions.RelayAddress6 = "default"
-		}
+		formatRememberedRelayOptions(c, &crocOptions)
 		bConfig, err := json.MarshalIndent(crocOptions, "", "    ")
 		if err != nil {
 			log.Error(err)
@@ -1008,10 +1115,8 @@ func receive(c *cli.Context) (err error) {
 		NoUpdateCheck:     c.Bool("no-update-check"),
 		Transport:         croc.TransportAuto,
 	}
-	if crocOptions.RelayAddress != models.DEFAULT_RELAY {
-		crocOptions.RelayAddress6 = ""
-	} else if crocOptions.RelayAddress6 != models.DEFAULT_RELAY6 {
-		crocOptions.RelayAddress = ""
+	if err = resolveCLIRelayOptions(c, &crocOptions); err != nil {
+		return err
 	}
 
 	switch c.Args().Len() {
@@ -1080,7 +1185,7 @@ Run croc with no argument and paste the link at the prompt, or use:
 		if !c.IsSet("local") {
 			crocOptions.OnlyLocal = rememberedOptions.OnlyLocal
 		}
-		if !c.IsSet("relay") && strings.HasPrefix(rememberedOptions.RelayAddress, "non-default:") {
+		if !c.IsSet("relay") && !c.IsSet("relays") && strings.HasPrefix(rememberedOptions.RelayAddress, "non-default:") {
 			var rememberedAddr = strings.TrimPrefix(rememberedOptions.RelayAddress, "non-default:")
 			rememberedAddr = strings.TrimSpace(rememberedAddr)
 			crocOptions.RelayAddress = rememberedAddr
@@ -1089,6 +1194,11 @@ Run croc with no argument and paste the link at the prompt, or use:
 			var rememberedAddr = strings.TrimPrefix(rememberedOptions.RelayAddress6, "non-default:")
 			rememberedAddr = strings.TrimSpace(rememberedAddr)
 			crocOptions.RelayAddress6 = rememberedAddr
+		}
+		if !c.IsSet("relay") && !c.IsSet("relays") && !c.IsSet("relay6") && len(rememberedOptions.RelayPool) > 0 {
+			crocOptions.RelayPool = append([]string(nil), rememberedOptions.RelayPool...)
+			crocOptions.RelayAddress = rememberedOptions.RelayPool[0]
+			crocOptions.RelayAddress6 = ""
 		}
 	}
 	publicRelayMode := usesPublicRelay(c, crocOptions)
@@ -1118,6 +1228,10 @@ Run croc with no argument and paste the link at the prompt, or use:
 		if err = assignPublicRelayForCode(&crocOptions); err != nil {
 			return fmt.Errorf("could not select public relay: %w", err)
 		}
+	} else if len(crocOptions.RelayPool) > 1 {
+		if err = assignCustomRelayPoolForCode(&crocOptions); err != nil {
+			return fmt.Errorf("could not rank custom relays: %w", err)
+		}
 	}
 	if c.String("out") != "" {
 		if err = os.Chdir(c.String("out")); err != nil {
@@ -1134,17 +1248,9 @@ Run croc with no argument and paste the link at the prompt, or use:
 	if doRemember {
 		log.Debug("saving config file")
 		var bConfig []byte
-		if c.String("relay") != models.DEFAULT_RELAY {
-			crocOptions.RelayAddress = "non-default: " + c.String("relay")
-		} else {
-			crocOptions.RelayAddress = "default"
-		}
-		if c.String("relay6") != models.DEFAULT_RELAY6 {
-			crocOptions.RelayAddress6 = "non-default: " + c.String("relay6")
-		} else {
-			crocOptions.RelayAddress6 = "default"
-		}
-		bConfig, err = json.MarshalIndent(crocOptions, "", "    ")
+		savedOptions := crocOptions
+		formatRememberedRelayOptions(c, &savedOptions)
+		bConfig, err = json.MarshalIndent(savedOptions, "", "    ")
 		if err != nil {
 			log.Error(err)
 			return

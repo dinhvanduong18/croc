@@ -3,6 +3,8 @@ package croc
 import (
 	"strings"
 	"testing"
+
+	"github.com/schollz/croc/v11/src/models"
 )
 
 func TestFormatSendInstructionsPlain(t *testing.T) {
@@ -157,5 +159,49 @@ func TestFormatSendInstructionsQuotesSecret(t *testing.T) {
 	got := formatSendInstructions("my code", "--pass 'foo&bar' ", "", "", false)
 	if got != want {
 		t.Fatalf("instructions differ:\nwant: %q\n got: %q", want, got)
+	}
+}
+
+func TestSendRelayFlagValue(t *testing.T) {
+	tests := []struct {
+		name string
+		opts Options
+		want string
+	}{
+		{
+			name: "public relay omitted",
+			opts: Options{PublicRelay: true, RelayAddress: "1.getcroc.com:9009"},
+			want: "",
+		},
+		{
+			name: "local only omitted",
+			opts: Options{OnlyLocal: true, RelayAddress: "relay.example:9009", RelayPool: []string{"r1:9009", "r2:9009"}},
+			want: "",
+		},
+		{
+			name: "default relay omitted",
+			opts: Options{RelayAddress: models.DEFAULT_RELAY},
+			want: "",
+		},
+		{
+			name: "single custom relay",
+			opts: Options{RelayAddress: "relay.example:9009"},
+			want: "relay.example:9009",
+		},
+		{
+			name: "multi relay pool",
+			opts: Options{
+				RelayAddress: "r1.example:9009",
+				RelayPool:    []string{"r1.example:9009", "r2.example:9009", "r3.example:9009"},
+			},
+			want: "r1.example:9009,r2.example:9009,r3.example:9009",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sendRelayFlagValue(&tc.opts); got != tc.want {
+				t.Fatalf("sendRelayFlagValue() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

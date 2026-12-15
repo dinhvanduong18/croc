@@ -4,8 +4,11 @@ import type { TransferSettings } from "./protocol/types";
 import {
   bestRelayCookieMaxAge,
   clearBestRelayOnConnectionError,
+  generateCodeForRankedRelay,
   generateCodeForRelay,
   loadBestRelay,
+  rankRelays,
+  rankedRelayIndices,
   RelayPreloader,
   relayProbeTimeoutMs,
   rememberBestRelay,
@@ -222,5 +225,26 @@ describe("relay-matched code generation", () => {
     await expect(generateCodeForRelay(3, 3)).rejects.toThrow(
       "Relay index is outside the relay pool",
     );
+  });
+
+  it("matches ranked HRW order and top-ranked code generation", async () => {
+    const pool = ["r1.example:9009", "r2.example:9009", "r3.example:9009"];
+    const rankedA = await rankRelays("alpha-bravo-charlie", pool);
+    const rankedB = await rankRelays("alpha-bravo-charlie", [...pool].reverse());
+    expect(rankedB).toEqual(rankedA);
+
+    const indices = await rankedRelayIndices("alpha-bravo-charlie", pool);
+    expect(indices.map((i) => pool[i])).toEqual(rankedA);
+
+    const targetIndex = 2;
+    const candidates = ["acid-acorn-acre", "poker-hedge-floss", "alpha-bravo-charlie"];
+    const code = await generateCodeForRankedRelay(
+      targetIndex,
+      pool,
+      () => candidates.shift()!,
+      async (candidate) =>
+        candidate === "alpha-bravo-charlie" ? [2, 0, 1] : [0, 1, 2],
+    );
+    expect(code).toBe("alpha-bravo-charlie");
   });
 });

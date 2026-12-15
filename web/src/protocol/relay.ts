@@ -110,6 +110,44 @@ export async function connectRelay(
   }
 }
 
+export async function connectRankedRelay(
+  settings: TransferSettings,
+  room: string,
+  candidateIndices: readonly number[],
+  signal?: AbortSignal,
+): Promise<{ relay: RelayConnection; relayIndex: number }> {
+  if (candidateIndices.length === 0) {
+    throw new Error("No croc relay candidates available");
+  }
+  let lastError: unknown;
+  for (const relayIndex of candidateIndices) {
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException("Transfer cancelled", "AbortError");
+    }
+    try {
+      const relay = await connectRelay(
+        settings,
+        room,
+        controlPort(relayAddress(settings, relayIndex)),
+        relayIndex,
+        signal,
+      );
+      return { relay, relayIndex };
+    } catch (error) {
+      if (signal?.aborted || !isRelayConnectionError(error)) {
+        throw error;
+      }
+      lastError = error;
+      console.debug("croc relay connection failed, trying next ranked candidate", {
+        relayIndex,
+        address: settings.relayAddresses[relayIndex],
+        error: errorMessage(error),
+      });
+    }
+  }
+  throw lastError;
+}
+
 export async function measureRelayLatency(
   settings: TransferSettings,
   relayIndex: number,

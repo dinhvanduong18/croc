@@ -257,12 +257,11 @@ func relayForCode(explicit, code string) (string, error) {
 	if explicit != "" {
 		return explicit, nil
 	}
-	relays := publicrelay.Relays()
-	index, err := codephrase.RelayIndex(code, len(relays))
+	ranked, err := codephrase.RankRelays(code, publicrelay.Relays())
 	if err != nil {
 		return "", err
 	}
-	return relays[index], nil
+	return ranked[0], nil
 }
 
 func (h *Host) serveRendezvous(invite *invitation) {

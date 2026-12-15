@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	relayHappyEyeballsDelay = 50 * time.Millisecond
-	relayDiscoveryStagger   = 75 * time.Millisecond
+	relayHappyEyeballsDelay    = 50 * time.Millisecond
+	relayDiscoveryStagger      = 75 * time.Millisecond
+	defaultOrderedRelayTimeout = 2 * time.Second
 )
 
 type rawRelayDialResult struct {
@@ -113,11 +114,67 @@ func (c *Client) connectRelayControl(addresses ...string) (relayControlResult, e
 	return c.connectRelayControlContext(ctx, addresses...)
 }
 
+func (c *Client) orderedCandidateDialTimeout() time.Duration {
+	if c != nil && c.orderedDialTimeoutOverride > 0 {
+		return c.orderedDialTimeoutOverride
+	}
+	return defaultOrderedRelayTimeout
+}
+
 func (c *Client) connectRelayControlContext(ctx context.Context, addresses ...string) (relayControlResult, error) {
+	if c != nil && len(c.Options.RelayPool) > 1 {
+		return c.connectOrderedRelayControlContext(ctx, addresses...)
+	}
 	connection, address, err := raceRelayTCP(ctx, addresses, 5*time.Second, relayHappyEyeballsDelay)
 	if err != nil {
 		return relayControlResult{}, err
 	}
+	return c.handshakeRelayControlConnection(ctx, connection, address)
+}
+
+func (c *Client) connectOrderedRelayControlContext(ctx context.Context, addresses ...string) (relayControlResult, error) {
+	unique := make([]string, 0, len(addresses))
+	for _, address := range addresses {
+		address = normalizeRelayAddress(address)
+		if address == "" || slices.Contains(unique, address) {
+			continue
+		}
+		unique = append(unique, address)
+	}
+	if len(unique) == 0 {
+		return relayControlResult{}, errors.New("found no addresses to connect")
+	}
+
+	perCandidateTimeout := c.orderedCandidateDialTimeout()
+	var failures []error
+	for _, address := range unique {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return relayControlResult{}, ctxErr
+		}
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, perCandidateTimeout)
+		connection, dialErr := comm.NewConnectionContext(attemptCtx, address, perCandidateTimeout)
+		if dialErr != nil {
+			cancelAttempt()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return relayControlResult{}, ctxErr
+			}
+			failures = append(failures, fmt.Errorf("%s: %w", address, dialErr))
+			continue
+		}
+		result, handshakeErr := c.handshakeRelayControlConnection(attemptCtx, connection, address)
+		cancelAttempt()
+		if handshakeErr == nil {
+			return result, nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return relayControlResult{}, ctxErr
+		}
+		failures = append(failures, fmt.Errorf("%s: %w", address, handshakeErr))
+	}
+	return relayControlResult{}, errors.Join(failures...)
+}
+
+func (c *Client) handshakeRelayControlConnection(ctx context.Context, connection *comm.Comm, address string) (relayControlResult, error) {
 	stopClose := context.AfterFunc(ctx, connection.Close)
 	banner, externalIP, capability, err := tcp.HandshakeTCPServerCapability(connection, c.Options.RelayPassword, c.Options.RoomName)
 	closeStopped := stopClose()

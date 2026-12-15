@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/schollz/croc/v11/internal/cli"
+	"github.com/schollz/croc/v11/src/codephrase"
 	"github.com/schollz/croc/v11/src/croc"
 	"github.com/schollz/croc/v11/src/models"
 	"github.com/schollz/croc/v11/src/publicrelay"
@@ -812,21 +813,64 @@ func TestUsesPublicRelayOnlyForUnmodifiedDefaults(t *testing.T) {
 }
 
 func TestAssignPublicRelayForCode(t *testing.T) {
-	tests := map[string]string{
-		"Word-word-word":    "1.getcroc.com:9009",
-		"poker-hedge-floss": "2.getcroc.com:9009",
-		"acid-acorn-acre":   "3.getcroc.com:9009",
-		"custom-passphrase": "4.getcroc.com:9009",
-	}
-	for code, address := range tests {
+	relays := publicrelay.Relays()
+	for _, code := range []string{
+		"Word-word-word",
+		"poker-hedge-floss",
+		"acid-acorn-acre",
+		"custom-passphrase",
+	} {
+		wantRanked, err := codephrase.RankRelays(code, relays)
+		require.NoError(t, err)
+
 		options := croc.Options{SharedSecret: code, RelayAddress6: models.DEFAULT_RELAY6}
-		if err := assignPublicRelayForCode(&options); err != nil {
-			t.Fatalf("assign %q: %v", code, err)
-		}
-		if options.RelayAddress != address || options.RelayAddress6 != "" || !options.PublicRelay {
-			t.Fatalf("assign %q = %#v", code, options)
-		}
+		require.NoError(t, assignPublicRelayForCode(&options))
+		require.Equal(t, wantRanked[0], options.RelayAddress)
+		require.Equal(t, wantRanked, options.RelayPool)
+		require.Empty(t, options.RelayAddress6)
+		require.True(t, options.PublicRelay)
 	}
+}
+
+func TestAssignCustomRelayPoolForCodeIsOrderIndependent(t *testing.T) {
+	poolA := []string{"127.0.0.1:9009", "127.0.0.1:9109", "127.0.0.1:9209"}
+	poolB := []string{"127.0.0.1:9209", "127.0.0.1:9009", "127.0.0.1:9109"}
+	optsA := croc.Options{SharedSecret: "phase1-test-code", RelayPool: append([]string(nil), poolA...)}
+	optsB := croc.Options{SharedSecret: "phase1-test-code", RelayPool: append([]string(nil), poolB...)}
+	require.NoError(t, assignCustomRelayPoolForCode(&optsA))
+	require.NoError(t, assignCustomRelayPoolForCode(&optsB))
+	require.Equal(t, optsA.RelayPool, optsB.RelayPool)
+	require.Equal(t, optsA.RelayAddress, optsB.RelayAddress)
+	require.False(t, optsA.PublicRelay)
+}
+
+func TestFormatRememberedRelayOptions(t *testing.T) {
+	app := newApp()
+	for _, command := range app.Commands {
+		if command.Name != "send" {
+			continue
+		}
+		command.Action = func(ctx *cli.Context) error {
+			pubOpts := croc.Options{
+				PublicRelay: true,
+				RelayPool:   []string{"1.getcroc.com:9009", "2.getcroc.com:9009"},
+			}
+			formatRememberedRelayOptions(ctx, &pubOpts)
+			require.Nil(t, pubOpts.RelayPool)
+			require.Equal(t, "default", pubOpts.RelayAddress)
+
+			customOpts := croc.Options{
+				PublicRelay: false,
+				RelayPool:   []string{"r1:9009", "r2:9009"},
+			}
+			formatRememberedRelayOptions(ctx, &customOpts)
+			require.Equal(t, []string{"r1:9009", "r2:9009"}, customOpts.RelayPool)
+			return nil
+		}
+		require.NoError(t, app.Run([]string{"croc", "send"}))
+		return
+	}
+	t.Fatal("send command not found")
 }
 
 func TestSelectBestPublicRelay(t *testing.T) {
@@ -1229,4 +1273,147 @@ func TestWriteTailcatRelayFallbackWarning(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResolveCLIRelayOptionsMultiRelay(t *testing.T) {
+	runResolve := func(t *testing.T, args []string) (croc.Options, bool, error) {
+		t.Helper()
+		app := newApp()
+		var got croc.Options
+		var isPublic bool
+		for _, command := range app.Commands {
+			if command.Name != "send" {
+				continue
+			}
+			command.Action = func(ctx *cli.Context) error {
+				got = croc.Options{
+					RelayAddress:  ctx.String("relay"),
+					RelayAddress6: ctx.String("relay6"),
+					OnlyLocal:     ctx.Bool("local"),
+				}
+				if err := resolveCLIRelayOptions(ctx, &got); err != nil {
+					return err
+				}
+				isPublic = usesPublicRelay(ctx, got)
+				return nil
+			}
+			err := app.Run(args)
+			return got, isPublic, err
+		}
+		t.Fatal("send command not found")
+		return croc.Options{}, false, nil
+	}
+
+	t.Run("comma-separated --relay sets pool and clears relay6", func(t *testing.T) {
+		unsetEnv(t, "CROC_RELAY")
+		unsetEnv(t, "CROC_RELAYS")
+		got, isPublic, err := runResolve(t, []string{"croc", "--relay", "r1.example:9009,r2.example,r1.example:9009", "send"})
+		require.NoError(t, err)
+		require.False(t, isPublic)
+		require.Equal(t, []string{"r1.example:9009", "r2.example:9009"}, got.RelayPool)
+		require.Equal(t, "r1.example:9009", got.RelayAddress)
+		require.Empty(t, got.RelayAddress6)
+	})
+
+	t.Run("--relays flag populates pool", func(t *testing.T) {
+		unsetEnv(t, "CROC_RELAY")
+		unsetEnv(t, "CROC_RELAYS")
+		got, isPublic, err := runResolve(t, []string{"croc", "--relays", "r1.example:9010,r2.example:9011", "send"})
+		require.NoError(t, err)
+		require.False(t, isPublic)
+		require.Equal(t, []string{"r1.example:9010", "r2.example:9011"}, got.RelayPool)
+		require.Equal(t, "r1.example:9010", got.RelayAddress)
+		require.Empty(t, got.RelayAddress6)
+	})
+
+	t.Run("CROC_RELAYS env populates pool", func(t *testing.T) {
+		unsetEnv(t, "CROC_RELAY")
+		t.Setenv("CROC_RELAYS", "r1.example:9009,r2.example:9009")
+		got, isPublic, err := runResolve(t, []string{"croc", "send"})
+		require.NoError(t, err)
+		require.False(t, isPublic)
+		require.Equal(t, []string{"r1.example:9009", "r2.example:9009"}, got.RelayPool)
+		require.Equal(t, "r1.example:9009", got.RelayAddress)
+	})
+
+	t.Run("explicit single --relay overrides CROC_RELAYS", func(t *testing.T) {
+		unsetEnv(t, "CROC_RELAY")
+		t.Setenv("CROC_RELAYS", "r1.example:9009,r2.example:9009")
+		got, isPublic, err := runResolve(t, []string{"croc", "--relay", "single.example:9009", "send"})
+		require.NoError(t, err)
+		require.False(t, isPublic)
+		require.Nil(t, got.RelayPool)
+		require.Equal(t, "single.example:9009", got.RelayAddress)
+		require.Empty(t, got.RelayAddress6)
+	})
+
+	t.Run("invalid relay list returns error", func(t *testing.T) {
+		unsetEnv(t, "CROC_RELAY")
+		unsetEnv(t, "CROC_RELAYS")
+		for _, args := range [][]string{
+			{"croc", "--relays", "https://bad.example:9009", "send"},
+			{"croc", "--relays", "r1.example:9009,,r2.example:9009", "send"},
+			{"croc", "--relay", "r1.example:9009,", "send"},
+		} {
+			_, _, err := runResolve(t, args)
+			require.Error(t, err)
+		}
+	})
+}
+
+func TestApplyRememberedSendOptionsRelayPool(t *testing.T) {
+	unsetEnv(t, "CROC_RELAY")
+	unsetEnv(t, "CROC_RELAYS")
+	remembered := croc.Options{
+		RelayAddress: "default",
+		RelayPool:    []string{"r1.example:9009", "r2.example:9009"},
+	}
+
+	t.Run("inherits remembered RelayPool when flags unset", func(t *testing.T) {
+		app := newApp()
+		for _, command := range app.Commands {
+			if command.Name != "send" {
+				continue
+			}
+			command.Action = func(ctx *cli.Context) error {
+				got := croc.Options{
+					RelayAddress:  ctx.String("relay"),
+					RelayAddress6: ctx.String("relay6"),
+				}
+				require.NoError(t, resolveCLIRelayOptions(ctx, &got))
+				applyRememberedSendOptions(ctx, &got, remembered)
+				require.Equal(t, []string{"r1.example:9009", "r2.example:9009"}, got.RelayPool)
+				require.Equal(t, "r1.example:9009", got.RelayAddress)
+				require.Empty(t, got.RelayAddress6)
+				require.False(t, usesPublicRelay(ctx, got))
+				return nil
+			}
+			require.NoError(t, app.Run([]string{"croc", "send"}))
+			return
+		}
+		t.Fatal("send command not found")
+	})
+
+	t.Run("explicit --relay overrides remembered RelayPool", func(t *testing.T) {
+		app := newApp()
+		for _, command := range app.Commands {
+			if command.Name != "send" {
+				continue
+			}
+			command.Action = func(ctx *cli.Context) error {
+				got := croc.Options{
+					RelayAddress:  ctx.String("relay"),
+					RelayAddress6: ctx.String("relay6"),
+				}
+				require.NoError(t, resolveCLIRelayOptions(ctx, &got))
+				applyRememberedSendOptions(ctx, &got, remembered)
+				require.Nil(t, got.RelayPool)
+				require.Equal(t, "override.example:9009", got.RelayAddress)
+				return nil
+			}
+			require.NoError(t, app.Run([]string{"croc", "--relay", "override.example:9009", "send"}))
+			return
+		}
+		t.Fatal("send command not found")
+	})
 }

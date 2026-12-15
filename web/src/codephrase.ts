@@ -97,3 +97,4 @@ export async function relayIndex(secret: string, count: number) {
   const hash = await digestHex(new TextEncoder().encode(secret));
   return Number(BigInt("0x" + hash) % BigInt(count));
 }
+export { rankRelays, rankedRelayIndices } from "./protocol/relay-ranking";

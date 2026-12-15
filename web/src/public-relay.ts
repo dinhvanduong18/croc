@@ -3,8 +3,11 @@ import {
   isRelayConnectionError,
   measureRelayLatency,
 } from "./protocol/client";
+import { rankRelays, rankedRelayIndices } from "./protocol/relay-ranking";
 import type { TransferSettings } from "./protocol/types";
 import { protocolEngine } from "./protocol/engine";
+
+export { rankRelays, rankedRelayIndices };
 
 export const relayProbeTimeoutMs = 5_000;
 export const bestRelayCookieName = "croc-best-relay";
@@ -224,11 +227,41 @@ export async function generateCodeForRelay(
   if (!Number.isSafeInteger(relayCount) || relayCount < 1) {
     throw new Error("Relay count must be positive");
   }
-  if (!Number.isSafeInteger(relayIndex) || relayIndex < 0 || relayIndex >= relayCount) {
+  if (
+    !Number.isSafeInteger(relayIndex) ||
+    relayIndex < 0 ||
+    relayIndex >= relayCount
+  ) {
     throw new Error("Relay index is outside the relay pool");
   }
   for (;;) {
     const code = generator();
     if ((await indexer(code, relayCount)) === relayIndex) return code;
+  }
+}
+
+export async function generateCodeForRankedRelay(
+  relayIndex: number,
+  relays: readonly string[],
+  generator: () => string = generateCode,
+  ranker: (code: string, relays: readonly string[]) => Promise<number[]> = (
+    code,
+    list,
+  ) => protocolEngine().rankedRelayIndices(code, list),
+) {
+  if (!Array.isArray(relays) || relays.length === 0) {
+    throw new Error("Relay pool must be non-empty");
+  }
+  if (
+    !Number.isSafeInteger(relayIndex) ||
+    relayIndex < 0 ||
+    relayIndex >= relays.length
+  ) {
+    throw new Error("Relay index is outside the relay pool");
+  }
+  for (;;) {
+    const code = generator();
+    const ranked = await ranker(code, relays);
+    if (ranked[0] === relayIndex) return code;
   }
 }

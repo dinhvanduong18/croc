@@ -78,7 +78,7 @@ import {
 import { makeDirectReceiveURL, ShareQRCode } from "./share-qr";
 import {
   clearBestRelayOnConnectionError,
-  generateCodeForRelay,
+  generateCodeForRankedRelay,
   RelayPreloader,
 } from "./public-relay";
 import {
@@ -998,9 +998,9 @@ export function App() {
       onCacheState: (cached) =>
         setSendStatus(cached ? "Using saved relay…" : "Finding fastest relay…"),
     });
-    const code = await generateCodeForRelay(
+    const code = await generateCodeForRankedRelay(
       relayIndex,
-      settings.relayAddresses.length,
+      settings.relayAddresses,
     );
     setSendCode(code);
     const sendingText = sendContent === "text";

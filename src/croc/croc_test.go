@@ -3286,3 +3286,298 @@ func TestRunCtx(t *testing.T) {
 		t.Fatal("Test timeout after 5 seconds")
 	}
 }
+
+func TestNewClientNormalizesRelayPoolAndReconnectCandidates(t *testing.T) {
+	client, err := New(Options{
+		SharedSecret: "test-relay-pool-secret",
+		Curve:        "p256",
+		RelayPool:    []string{"127.0.0.1:9009", "127.0.0.1", "127.0.0.1:9009", "127.0.0.1:9109"},
+	})
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	assert.Equal(t, []string{"127.0.0.1:9009", "127.0.0.1:9109"}, client.Options.RelayPool)
+	assert.Equal(t, "127.0.0.1:9009", client.Options.RelayAddress)
+	assert.Equal(t, []string{"127.0.0.1:9009", "127.0.0.1:9109"}, client.reconnectRelayCandidates())
+}
+
+func TestPhase1EndToEndFailoverWhenPrimaryRelayDown(t *testing.T) {
+	relayCtx, cancelRelay := context.WithCancel(t.Context())
+	defer cancelRelay()
+
+	deadPrimary := closedLocalAddr(t)
+	liveBackup := startTestRelayPair(t, relayCtx, "pass123")
+
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+	payload := bytes.Repeat([]byte("phase1-failover-payload-"), 2048)
+	srcFile := filepath.Join(srcDir, "payload.bin")
+	if err := os.WriteFile(srcFile, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	filesInfo, emptyFolders, totalFolders, err := GetFilesInfoWithExactExclusionsContext(
+		t.Context(), []string{srcFile}, false, false, nil, nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pool := []string{deadPrimary, liveBackup}
+	sender, err := New(Options{
+		IsSender:                   true,
+		SharedSecret:               "phase1-e2e-dead-primary",
+		RelayAddress:               pool[0],
+		RelayPool:                  append([]string(nil), pool...),
+		RelayPassword:              "pass123",
+		DisableLocal:               true,
+		NoPrompt:                   true,
+		NoCompress:                 true,
+		Overwrite:                  true,
+		DisableClipboard:           true,
+		NoUpdateCheck:              true,
+		Transport:                  TransportRelay,
+		Curve:                      "p256",
+		RelayPorts:                 []string{"9009", "9010"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender.orderedDialTimeoutOverride = 250 * time.Millisecond
+
+	receiver, err := New(Options{
+		IsSender:         false,
+		SharedSecret:     "phase1-e2e-dead-primary",
+		RelayAddress:     pool[0],
+		RelayPool:        append([]string(nil), pool...),
+		RelayPassword:    "pass123",
+		DisableLocal:     true,
+		NoPrompt:         true,
+		Overwrite:        true,
+		DisableClipboard: true,
+		NoUpdateCheck:    true,
+		OutDir:           dstDir,
+		Curve:            "p256",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiver.orderedDialTimeoutOverride = 250 * time.Millisecond
+
+	errCh := make(chan error, 2)
+	go func() {
+		errCh <- sender.Send(filesInfo, emptyFolders, totalFolders)
+	}()
+	go func() {
+		errCh <- receiver.Receive()
+	}()
+
+	for range 2 {
+		select {
+		case runErr := <-errCh:
+			if runErr != nil {
+				t.Fatalf("transfer failed during failover: %v", runErr)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for Phase 1 failover transfer")
+		}
+	}
+
+	got, err := os.ReadFile(filepath.Join(dstDir, "payload.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(payload, got) {
+		t.Fatalf("received %d bytes, want %d bytes matching payload", len(got), len(payload))
+	}
+	routeAddr, _ := sender.currentRelayControlRoute()
+	assert.Equal(t, liveBackup, routeAddr)
+}
+
+func TestPhase1SenderFailsOverIfPrimaryDiesWhileWaitingForReceiver(t *testing.T) {
+	primaryCtx, cancelPrimary := context.WithCancel(t.Context())
+	defer cancelPrimary()
+	backupCtx, cancelBackup := context.WithCancel(t.Context())
+	defer cancelBackup()
+
+	primaryRelay := startTestRelayPair(t, primaryCtx, "pass123")
+	backupRelay := startTestRelayPair(t, backupCtx, "pass123")
+
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+	payload := bytes.Repeat([]byte("waiting-failover-"), 1024)
+	srcFile := filepath.Join(srcDir, "wait.bin")
+	if err := os.WriteFile(srcFile, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	filesInfo, emptyFolders, totalFolders, err := GetFilesInfoWithExactExclusionsContext(
+		t.Context(), []string{srcFile}, false, false, nil, nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pool := []string{primaryRelay, backupRelay}
+	sender, err := New(Options{
+		IsSender:         true,
+		SharedSecret:     "phase1-sender-wait-failover",
+		RelayAddress:     pool[0],
+		RelayPool:        append([]string(nil), pool...),
+		RelayPassword:    "pass123",
+		DisableLocal:     true,
+		NoPrompt:         true,
+		NoCompress:       true,
+		Overwrite:        true,
+		DisableClipboard: true,
+		NoUpdateCheck:    true,
+		Transport:        TransportRelay,
+		Curve:            "p256",
+		RelayPorts:       []string{"9009", "9010"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender.orderedDialTimeoutOverride = 250 * time.Millisecond
+
+	senderErr := make(chan error, 1)
+	go func() {
+		senderErr <- sender.Send(filesInfo, emptyFolders, totalFolders)
+	}()
+
+	// Wait until Sender has completed handshake on primaryRelay and is waiting for Receiver.
+	select {
+	case <-sender.externalIPReady:
+	case err := <-senderErr:
+		t.Fatalf("sender exited prematurely before primary shutdown: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for sender to connect to primary relay")
+	}
+
+	// Kill primaryRelay while Sender is waiting.
+	cancelPrimary()
+	// Wait briefly until primaryRelay stops accepting connections.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := tcp.PingServer(primaryRelay); err != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	receiver, err := New(Options{
+		IsSender:         false,
+		SharedSecret:     "phase1-sender-wait-failover",
+		RelayAddress:     pool[0],
+		RelayPool:        append([]string(nil), pool...),
+		RelayPassword:    "pass123",
+		DisableLocal:     true,
+		NoPrompt:         true,
+		Overwrite:        true,
+		DisableClipboard: true,
+		NoUpdateCheck:    true,
+		OutDir:           dstDir,
+		Curve:            "p256",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiver.orderedDialTimeoutOverride = 250 * time.Millisecond
+
+	recvErr := make(chan error, 1)
+	go func() {
+		recvErr <- receiver.Receive()
+	}()
+
+	select {
+	case err := <-senderErr:
+		if err != nil {
+			t.Fatalf("sender failed after primary relay died: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("sender timed out after primary relay died")
+	}
+	select {
+	case err := <-recvErr:
+		if err != nil {
+			t.Fatalf("receiver failed after primary relay died: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("receiver timed out after primary relay died")
+	}
+
+	got, err := os.ReadFile(filepath.Join(dstDir, "wait.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(payload, got) {
+		t.Fatalf("received %d bytes, want %d bytes", len(got), len(payload))
+	}
+	routeAddr, _ := sender.currentRelayControlRoute()
+	assert.Equal(t, backupRelay, routeAddr)
+}
+
+func TestPhase1ReconnectFailoverToBackupRelay(t *testing.T) {
+	backupCtx, cancelBackup := context.WithCancel(t.Context())
+	defer cancelBackup()
+
+	deadPrimary := closedLocalAddr(t)
+	backupRelay := startTestRelayPair(t, backupCtx, "pass123")
+
+	pool := []string{deadPrimary, backupRelay}
+	sender, err := New(Options{
+		IsSender:      true,
+		SharedSecret:  "phase1-reconnect-failover",
+		RelayAddress:  deadPrimary,
+		RelayPool:     append([]string(nil), pool...),
+		RelayPassword: "pass123",
+		Curve:         "p256",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender.nextReconnectRoom = "phase1-reconnect-room"
+	sender.setRelayControlRoute(deadPrimary, "", false)
+	sender.orderedDialTimeoutOverride = 250 * time.Millisecond
+
+	receiver, err := New(Options{
+		IsSender:      false,
+		SharedSecret:  "phase1-reconnect-failover",
+		RelayAddress:  deadPrimary,
+		RelayPool:     append([]string(nil), pool...),
+		RelayPassword: "pass123",
+		Curve:         "p256",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiver.nextReconnectRoom = "phase1-reconnect-room"
+	receiver.setRelayControlRoute(deadPrimary, "", false)
+	receiver.orderedDialTimeoutOverride = 250 * time.Millisecond
+
+	errCh := make(chan error, 2)
+	go func() { errCh <- sender.senderReconnectRelayAttempt(1) }()
+	go func() { errCh <- receiver.receiverReconnectRelayAttempt(1) }()
+
+	for range 2 {
+		select {
+		case recErr := <-errCh:
+			if recErr != nil {
+				t.Fatalf("reconnect failover failed: %v", recErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for reconnect failover")
+		}
+	}
+
+	if sender.connection(0) != nil {
+		defer sender.connection(0).Close()
+	}
+	if receiver.connection(0) != nil {
+		defer receiver.connection(0).Close()
+	}
+	senderRoute, _ := sender.currentRelayControlRoute()
+	receiverRoute, _ := receiver.currentRelayControlRoute()
+	assert.Equal(t, backupRelay, senderRoute)
+	assert.Equal(t, backupRelay, receiverRoute)
+}

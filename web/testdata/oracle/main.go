@@ -19,6 +19,7 @@ type request struct {
 	Password, Bytes, Key, Salt, Initiator, Responder []byte
 	Role, Handle, Count                              int
 	Curve, Purpose, Room, Code                       string
+	Relays                                           []string
 	Limit                                            int64
 }
 
@@ -96,6 +97,8 @@ func call(q request) (any, error) {
 		return map[string]any{"room": c.RoomName, "passphrase": c.PAKEPassphrase}, err
 	case "relay":
 		return codephrase.RelayIndex(q.Code, q.Count)
+	case "rankRelays":
+		return codephrase.RankRelays(q.Code, q.Relays)
 	}
 	return nil, fmt.Errorf("unknown method")
 }

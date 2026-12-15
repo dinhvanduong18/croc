@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"io"
 
@@ -25,6 +26,7 @@ const (
 
 	identityDomain   = "croc/spake2/participant/v2"
 	transcriptDomain = "croc/spake2/channel/v2"
+	subRoomDomain    = "croc-multipath-subroom-v1"
 )
 
 // Context contains the public session values authenticated by the channel key
@@ -123,6 +125,33 @@ func Derive(sharedKey []byte, context Context) (Keys, error) {
 // Confirm verifies a role-specific confirmation tag in constant time.
 func Confirm(expected, received []byte) bool {
 	return len(expected) == sha256.Size && hmac.Equal(expected, received)
+}
+
+// DeriveSubRoom derives an unlinkable 64-character hex room name for a multipath
+// relay connection slot using HKDF-SHA256 bound to the session encryption key,
+// base room name, path identifier, and 0-based connection slot index.
+func DeriveSubRoom(encryptionKey []byte, baseRoom, pathID string, slot int) (string, error) {
+	if len(encryptionKey) == 0 {
+		return "", fmt.Errorf("missing session encryption key")
+	}
+	if baseRoom == "" {
+		return "", fmt.Errorf("missing base room name")
+	}
+	if pathID == "" {
+		return "", fmt.Errorf("missing multipath path ID")
+	}
+	if slot < 0 {
+		return "", fmt.Errorf("invalid multipath slot %d", slot)
+	}
+	var slotBuf [8]byte
+	binary.BigEndian.PutUint64(slotBuf[:], uint64(slot))
+	info := frame([]byte(subRoomDomain), []byte(baseRoom), []byte(pathID), slotBuf[:])
+	reader := hkdf.New(sha256.New, encryptionKey, nil, info)
+	roomBytes := make([]byte, 32)
+	if _, err := io.ReadFull(reader, roomBytes); err != nil {
+		return "", fmt.Errorf("derive multipath sub-room: %w", err)
+	}
+	return hex.EncodeToString(roomBytes), nil
 }
 
 func confirmationTag(key, transcript []byte) []byte {

@@ -120,6 +120,39 @@ func (c *Client) installRelayDataConnection(index int, connection *comm.Comm) bo
 	return true
 }
 
+func (c *Client) appendRelayDataConnection(connection *comm.Comm) int {
+	if connection == nil {
+		return -1
+	}
+	c.connectionsMu.Lock()
+	defer c.connectionsMu.Unlock()
+	if c.selectedDataTransport.Load() == selectedTransportTailcat {
+		connection.Close()
+		return -1
+	}
+	if len(c.conn) == 0 {
+		c.conn = []*comm.Comm{nil, connection}
+		return 1
+	}
+	index := len(c.conn)
+	c.conn = append(c.conn, connection)
+	return index
+}
+
+func (c *Client) removeRelayDataConnection(connection *comm.Comm) {
+	if connection == nil {
+		return
+	}
+	c.connectionsMu.Lock()
+	for i := 1; i < len(c.conn); i++ {
+		if c.conn[i] == connection {
+			c.conn[i] = nil
+		}
+	}
+	c.connectionsMu.Unlock()
+	connection.Close()
+}
+
 func (c *Client) connectionsSnapshot() []*comm.Comm {
 	c.connectionsMu.RLock()
 	defer c.connectionsMu.RUnlock()

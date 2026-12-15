@@ -286,3 +286,82 @@ func sshRoomName(selector string) string {
 	digest := sha256.Sum256([]byte(selector + "croc-ssh-v1"))
 	return hex.EncodeToString(digest[:])
 }
+
+func TestRankRelaysDeterministicOrderAndConsistency(t *testing.T) {
+	pool := []string{
+		"1.getcroc.com:9009",
+		"2.getcroc.com:9009",
+		"3.getcroc.com:9009",
+		"4.getcroc.com:9009",
+	}
+	permuted := []string{
+		" 4.getcroc.com:9009 ",
+		"2.getcroc.com:9009",
+		"1.getcroc.com:9009",
+		"3.getcroc.com:9009",
+		"2.getcroc.com:9009",
+		"",
+	}
+
+	const code = "poker-hedge-floss"
+	rankedA, err := RankRelays(code, pool)
+	require.NoError(t, err)
+	require.Len(t, rankedA, 4)
+
+	rankedB, err := RankRelays(code, permuted)
+	require.NoError(t, err)
+	assert.Equal(t, rankedA, rankedB)
+
+	// Adding a 5th node must keep the relative order of the existing 4 nodes intact (HRW property).
+	expanded := append(append([]string(nil), pool...), "5.getcroc.com:9009")
+	rankedExpanded, err := RankRelays(code, expanded)
+	require.NoError(t, err)
+	require.Len(t, rankedExpanded, 5)
+
+	filtered := make([]string, 0, 4)
+	for _, addr := range rankedExpanded {
+		if addr != "5.getcroc.com:9009" {
+			filtered = append(filtered, addr)
+		}
+	}
+	assert.Equal(t, rankedA, filtered)
+
+	// Removing one node must leave the remaining nodes in the same relative order.
+	removed := rankedA[0]
+	shrunk := make([]string, 0, 3)
+	for _, addr := range pool {
+		if addr != removed {
+			shrunk = append(shrunk, addr)
+		}
+	}
+	rankedShrunk, err := RankRelays(code, shrunk)
+	require.NoError(t, err)
+	assert.Equal(t, rankedA[1:], rankedShrunk)
+
+	_, err = RankRelays(code, []string{"", "   "})
+	assert.ErrorIs(t, err, ErrInvalidRelayCount)
+}
+
+func TestGenerateForRankedRelay(t *testing.T) {
+	relays := []string{
+		"1.getcroc.com:9009",
+		"2.getcroc.com:9009",
+		"3.getcroc.com:9009",
+		"4.getcroc.com:9009",
+	}
+	for _, target := range relays {
+		code, err := GenerateForRankedRelay(target, relays)
+		require.NoError(t, err)
+		ranked, err := RankRelays(code, relays)
+		require.NoError(t, err)
+		assert.Equal(t, target, ranked[0])
+	}
+
+	_, err := generateForRankedRelay("missing:9009", relays, func() (string, error) { return "", nil })
+	assert.ErrorIs(t, err, ErrInvalidRelayIndex)
+	_, err = generateForRankedRelay("one:9009", nil, func() (string, error) { return "", nil })
+	assert.ErrorIs(t, err, ErrInvalidRelayCount)
+	want := errors.New("random source failed")
+	_, err = generateForRankedRelay(relays[0], relays, func() (string, error) { return "", want })
+	assert.ErrorIs(t, err, want)
+}

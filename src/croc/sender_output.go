@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/schollz/croc/v11/src/models"
 	"github.com/schollz/croc/v11/src/termui"
 )
 
@@ -53,6 +54,19 @@ Or open:
 `, webURL)
 	}
 	return instructions
+}
+
+func sendRelayFlagValue(options *Options) string {
+	if options == nil || options.PublicRelay || options.OnlyLocal {
+		return ""
+	}
+	if len(options.RelayPool) > 1 {
+		return strings.Join(options.RelayPool, ",")
+	}
+	if options.RelayAddress != "" && options.RelayAddress != models.DEFAULT_RELAY {
+		return options.RelayAddress
+	}
+	return ""
 }
 
 func formatClipboardText(secret, flags string, extended bool) string {

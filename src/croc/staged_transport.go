@@ -135,6 +135,7 @@ func (c *Client) activateStagedTransportSender(attempt *transferAttemptState) er
 		}()
 		return nil
 	}
+	multipathDone := false
 	failTailcat := func(stage string, setupErr error) error {
 		if tailcatFailed {
 			return nil
@@ -150,6 +151,14 @@ func (c *Client) activateStagedTransportSender(attempt *transferAttemptState) er
 		}
 		cancel()
 		if !relayStarted {
+			if c.multipathEligible() {
+				fallbackErr := c.selectRelayAfterTailcatFailure(stage, setupErr, tokenValue, attempt)
+				if fallbackErr != nil {
+					return fallbackErr
+				}
+				multipathDone = true
+				return nil
+			}
 			if err := startRelay(); err != nil {
 				return c.tailcatError("relay standby", err, tokenValue)
 			}
@@ -159,37 +168,40 @@ func (c *Client) activateStagedTransportSender(attempt *transferAttemptState) er
 	stagedFailure := func() error {
 		return fmt.Errorf("%w: Tailcat setup failed: %v; relay standby failed: %v", ErrRelayConnection, tailcatSetupErr, relaySetupErr)
 	}
+	handleTailcatFailure := func(stage string, setupErr error) (bool, error) {
+		if err := failTailcat(stage, setupErr); err != nil {
+			return true, err
+		}
+		if multipathDone {
+			return true, nil
+		}
+		if relayFailed {
+			return true, stagedFailure()
+		}
+		return false, nil
+	}
 
 	for {
 		select {
 		case result := <-listenResultC:
 			listenResultC = nil
 			if result.err != nil {
-				if err := failTailcat("listener setup", result.err); err != nil {
+				if done, err := handleTailcatFailure("listener setup", result.err); done {
 					return err
-				}
-				if relayFailed {
-					return stagedFailure()
 				}
 				continue
 			}
 			if result.listener == nil {
-				if err := failTailcat("listener setup", errors.New("empty listener")); err != nil {
+				if done, err := handleTailcatFailure("listener setup", errors.New("empty listener")); done {
 					return err
-				}
-				if relayFailed {
-					return stagedFailure()
 				}
 				continue
 			}
 			listener = result.listener
 			tokenValue = listener.Offer()
 			if err := c.validateTailcatOffer(tokenValue); err != nil {
-				if failErr := failTailcat("offer creation", err); failErr != nil {
+				if done, failErr := handleTailcatFailure("offer creation", err); done {
 					return failErr
-				}
-				if relayFailed {
-					return stagedFailure()
 				}
 				continue
 			}
@@ -219,11 +231,8 @@ func (c *Client) activateStagedTransportSender(attempt *transferAttemptState) er
 				if setupErr == nil {
 					setupErr = bundleErr
 				}
-				if err := failTailcat("peer connection", setupErr); err != nil {
+				if done, err := handleTailcatFailure("peer connection", setupErr); done {
 					return err
-				}
-				if relayFailed {
-					return stagedFailure()
 				}
 				continue
 			}
@@ -261,11 +270,8 @@ func (c *Client) activateStagedTransportSender(attempt *transferAttemptState) er
 			if derpBackup != nil {
 				return c.commitStagedTailcatSender(derpBackup, listener, cancel, tokenValue, attempt)
 			}
-			if err := failTailcat("transport selection", setupCtx.Err()); err != nil {
+			if done, err := handleTailcatFailure("transport selection", setupCtx.Err()); done {
 				return err
-			}
-			if relayFailed {
-				return stagedFailure()
 			}
 		case <-c.stop.ctx.Done():
 			return c.tailcatError("transport selection", c.stop.ctx.Err(), tokenValue)

@@ -1,5 +1,11 @@
 import type { PakeStart, PakeFinish, PeerKeys } from "./engine-types";
-import { codeComponents, sshCodeComponents, relayIndex } from "../codephrase";
+import {
+  codeComponents,
+  sshCodeComponents,
+  relayIndex,
+  rankRelays,
+  rankedRelayIndices,
+} from "../codephrase";
 export type {
   PakeStart,
   PakeFinish,
@@ -254,6 +260,10 @@ export class CrocProtocolEngine {
   sshCodeComponents = sshCodeComponents;
 
   relayIndex = relayIndex;
+
+  rankRelays = rankRelays;
+
+  rankedRelayIndices = rankedRelayIndices;
 
   pakeRelease(handle: number) {
     return this.call<void>("pakeRelease", [handle]);

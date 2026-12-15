@@ -1,9 +1,7 @@
 import { errorMessage, randomBytes, textEncoder } from "./bytes";
 import {
-  connectRelay,
-  controlPort,
+  connectRankedRelay,
   receiveControl,
-  relayAddress,
   sendControl,
 } from "./relay";
 import type { CrocMessage, TransferSettings } from "./types";
@@ -132,15 +130,14 @@ async function authorize(
   if (settings.relayAddresses.length === 0) {
     throw new Error("No croc relay is configured");
   }
-  const relayIndex = await engine.relayIndex(
+  const rankedRelays = await engine.rankedRelayIndices(
     code,
-    settings.relayAddresses.length,
+    settings.relayAddresses,
   );
-  const relay = await connectRelay(
+  const { relay } = await connectRankedRelay(
     settings,
     components.room,
-    controlPort(relayAddress(settings, relayIndex)),
-    relayIndex,
+    rankedRelays,
     signal,
   );
   const socket = relay.socket;

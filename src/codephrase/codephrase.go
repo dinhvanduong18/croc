@@ -3,6 +3,8 @@
 package codephrase
 
 import (
+	"bytes"
+	"cmp"
 	"crypto/rand"
 	"crypto/sha256"
 	_ "embed"
@@ -11,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"slices"
 	"strings"
 )
 
@@ -150,6 +153,92 @@ func RelayIndex(code string, relayCount int) (int, error) {
 	value := new(big.Int).SetBytes(digest[:])
 	value.Mod(value, big.NewInt(int64(relayCount)))
 	return int(value.Int64()), nil
+}
+
+// RankRelays orders relays deterministically for code using Rendezvous Hashing
+// (Highest Random Weight). The resulting order depends only on code and the set
+// of distinct relay entries, not on the input order.
+func RankRelays(code string, relays []string) ([]string, error) {
+	type scoredRelay struct {
+		address string
+		score   [sha256.Size]byte
+	}
+	unique := make([]scoredRelay, 0, len(relays))
+	seen := make(map[string]struct{}, len(relays))
+	for _, raw := range relays {
+		address := strings.TrimSpace(raw)
+		if address == "" {
+			continue
+		}
+		if _, exists := seen[address]; exists {
+			continue
+		}
+		seen[address] = struct{}{}
+		unique = append(unique, scoredRelay{
+			address: address,
+			score:   sha256.Sum256([]byte(code + "|" + address)),
+		})
+	}
+	if len(unique) == 0 {
+		return nil, ErrInvalidRelayCount
+	}
+	slices.SortFunc(unique, func(a, b scoredRelay) int {
+		if order := bytes.Compare(b.score[:], a.score[:]); order != 0 {
+			return order
+		}
+		return cmp.Compare(a.address, b.address)
+	})
+	ranked := make([]string, len(unique))
+	for i, item := range unique {
+		ranked[i] = item.address
+	}
+	return ranked, nil
+}
+
+// GenerateForRankedRelay returns a random three-word EFF code whose top
+// Rendezvous-Hashed relay in relays is target.
+func GenerateForRankedRelay(target string, relays []string) (string, error) {
+	return generateForRankedRelay(target, relays, Generate)
+}
+
+func generateForRankedRelay(target string, relays []string, generator func() (string, error)) (string, error) {
+	target = strings.TrimSpace(target)
+	uniqueCount := 0
+	found := false
+	seen := make(map[string]struct{}, len(relays))
+	for _, raw := range relays {
+		addr := strings.TrimSpace(raw)
+		if addr == "" {
+			continue
+		}
+		if _, exists := seen[addr]; exists {
+			continue
+		}
+		seen[addr] = struct{}{}
+		uniqueCount++
+		if addr == target {
+			found = true
+		}
+	}
+	if uniqueCount == 0 {
+		return "", ErrInvalidRelayCount
+	}
+	if !found {
+		return "", ErrInvalidRelayIndex
+	}
+	for {
+		code, err := generator()
+		if err != nil {
+			return "", err
+		}
+		ranked, err := RankRelays(code, relays)
+		if err != nil {
+			return "", err
+		}
+		if ranked[0] == target {
+			return code, nil
+		}
+	}
 }
 
 func generate(reader io.Reader) (string, error) {

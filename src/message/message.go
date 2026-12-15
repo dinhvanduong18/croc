@@ -53,10 +53,15 @@ const (
 	TypeFilePrepared     Type = "file-prepared"
 	TypeExactHashRequest Type = "exact-hash-request"
 	TypeExactHashResult  Type = "exact-hash-result"
-	TypeRelayStandby     Type = "relay-standby"
-	TypeRelayRamp        Type = "relay-ramp"
-	TypeSSHAuthorize     Type = "ssh-authorize"
-	TypeSSHOffer         Type = "ssh-offer"
+	TypeRelayStandby      Type = "relay-standby"
+	TypeRelayRamp         Type = "relay-ramp"
+	TypeMultipathOffer    Type = "multipath-offer"
+	TypeMultipathReady    Type = "multipath-ready"
+	TypeMultipathPathDrop Type = "multipath-path-drop"
+	TypeMultipathAck      Type = "multipath-ack"
+	TypeControlSync       Type = "control-sync"
+	TypeSSHAuthorize      Type = "ssh-authorize"
+	TypeSSHOffer          Type = "ssh-offer"
 )
 
 // FeatureSSHRendezvous marks the unencrypted PAKE negotiation for a shared

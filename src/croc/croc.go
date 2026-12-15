@@ -44,6 +44,7 @@ import (
 	"github.com/schollz/croc/v11/src/message"
 	"github.com/schollz/croc/v11/src/models"
 	"github.com/schollz/croc/v11/src/pakekey"
+	"github.com/schollz/croc/v11/src/publicrelay"
 	"github.com/schollz/croc/v11/src/receivefs"
 	"github.com/schollz/croc/v11/src/redact"
 	"github.com/schollz/croc/v11/src/tailcattransport"
@@ -103,6 +104,7 @@ type Options struct {
 	Debug             bool
 	RelayAddress      string
 	RelayAddress6     string
+	RelayPool         []string `json:",omitempty"`
 	PublicRelay       bool
 	RelayPorts        []string
 	RelayPassword     string
@@ -238,6 +240,8 @@ type Client struct {
 
 	TotalSent              int64
 	TotalChunksTransferred int
+	receiveChunks          *receiveChunkTracker
+	receiveAckBatch        []int64
 	limiter                *rate.Limiter
 	dataAEAD               cipher.AEAD
 
@@ -265,6 +269,10 @@ type Client struct {
 	peerChunkedFileInfo        bool
 	peerStagedTransport        bool
 	peerImplicitTailcatReady   bool
+	peerMultipathRelay         bool
+	peerMultipathActive        bool
+	peerControlFailover        bool
+	multipathOfferReceived     bool
 	incomingFileManifest       *incomingFileManifest
 	tailcat                    tailcatClientState
 	transportSelectionReceived bool
@@ -319,10 +327,16 @@ type Client struct {
 	senderWorkerSequence     int
 	relayStandbyMu           sync.Mutex
 	relayStandbyReady        bool
-	stagedRelayDelayOverride time.Duration
-	stagedSelectionOverride  time.Duration
-	senderRouteWaitOverride  time.Duration
-	localIPLookup            func() ([]string, error)
+	stagedRelayDelayOverride     time.Duration
+	stagedSelectionOverride      time.Duration
+	senderRouteWaitOverride      time.Duration
+	orderedDialTimeoutOverride   time.Duration
+	multipathMinBytesOverride      int64
+	multipathDialTimeoutOverride   time.Duration
+	multipathConnsPerRelayOverride int
+	multipathHedgeDelayOverride    time.Duration
+	relayNodes                     []publicrelay.Node
+	localIPLookup                  func() ([]string, error)
 	relayDataOpen            func(*transferAttemptState, []int, bool) error
 
 	// ctx.go for graceful shutdown
@@ -467,6 +481,21 @@ func newClient(ops Options, transport tailcatDataTransport) (c *Client, err erro
 	c.reconnectVersion = ReconnectVersion
 
 	c.conn = make([]*comm.Comm, 16)
+	if len(c.Options.RelayPool) > 0 {
+		normalizedPool := make([]string, 0, len(c.Options.RelayPool))
+		for _, address := range c.Options.RelayPool {
+			normalized := normalizeRelayAddress(address)
+			if normalized == "" || slices.Contains(normalizedPool, normalized) {
+				continue
+			}
+			normalizedPool = append(normalizedPool, normalized)
+			c.rememberReconnectRelayAddress(normalized)
+		}
+		c.Options.RelayPool = normalizedPool
+		if len(normalizedPool) > 0 && c.Options.RelayAddress == "" {
+			c.Options.RelayAddress = normalizedPool[0]
+		}
+	}
 	c.filesReady = make(chan struct{})
 
 	// initialize throttler
@@ -564,10 +593,18 @@ type transferAttemptState struct {
 	dataMu         sync.Mutex
 	dataClosed     bool
 	dataWorkers    sync.WaitGroup
-	errc           chan error
-	control        *comm.Comm
-	once           sync.Once
-	tailcat        tailcatAttemptState
+	errc                  chan error
+	controlMu             sync.Mutex
+	control               *comm.Comm
+	once                  sync.Once
+	tailcat               tailcatAttemptState
+	multipathActivated    atomic.Bool
+	multipathMu           sync.Mutex
+	multipathPaths        map[string]*dataPath
+	multipathConnPaths    map[*comm.Comm]string
+	multipathReady        []string
+	multipathReadySet     bool
+	multipathOpenComplete bool
 }
 
 func (a *transferAttemptState) report(err error) {
@@ -582,8 +619,8 @@ func (a *transferAttemptState) report(err error) {
 		case a.errc <- err:
 		default:
 		}
-		if a.control != nil {
-			a.control.Close()
+		if ctrl := a.getControl(); ctrl != nil {
+			ctrl.Close()
 		}
 	})
 }
@@ -706,6 +743,41 @@ func (c *Client) markSenderRouteReady() {
 	})
 }
 
+func (c *Client) controlRelayCandidates() []string {
+	if c.Options.OnlyLocal {
+		return nil
+	}
+	if len(c.Options.RelayPool) > 0 && c.Options.IP == "" {
+		candidates := make([]string, 0, len(c.Options.RelayPool))
+		for _, address := range c.Options.RelayPool {
+			address = normalizeRelayAddress(address)
+			if address != "" && !slices.Contains(candidates, address) {
+				candidates = append(candidates, address)
+			}
+		}
+		return candidates
+	}
+	candidates := make([]string, 0, 2)
+	for _, address := range []string{c.Options.RelayAddress6, c.Options.RelayAddress} {
+		address = normalizeRelayAddress(address)
+		if address != "" && !slices.Contains(candidates, address) {
+			candidates = append(candidates, address)
+		}
+	}
+	return candidates
+}
+
+func (c *Client) setExternalIPAndMarkReady(externalIP string) {
+	if c.externalIPReady == nil {
+		c.ExternalIP = externalIP
+		return
+	}
+	c.externalIPReadyOnce.Do(func() {
+		c.ExternalIP = externalIP
+		close(c.externalIPReady)
+	})
+}
+
 func (c *Client) markExternalIPReady() {
 	if c.externalIPReady == nil {
 		return
@@ -785,6 +857,10 @@ func (c *Client) resetForReconnectAttempt(attempt int) error {
 	c.peerChunkedFileInfo = false
 	c.peerStagedTransport = false
 	c.peerImplicitTailcatReady = false
+	c.peerMultipathRelay = false
+	c.peerMultipathActive = false
+	c.peerControlFailover = false
+	c.multipathOfferReceived = false
 	c.retainCompletedReceiveIdentities()
 	c.bundles = bundleClientState{}
 	c.receiveChoices = nil
@@ -802,6 +878,8 @@ func (c *Client) resetForReconnectAttempt(attempt int) error {
 	c.CurrentFileChunkCount = 0
 	c.TotalSent = 0
 	c.TotalChunksTransferred = 0
+	c.receiveChunks = nil
+	c.receiveAckBatch = nil
 	c.numfinished = 0
 	if !c.Options.IsSender {
 		pakeInstance, err := pakekey.Init(
@@ -1780,7 +1858,13 @@ func (c *Client) reconnectRelayAttempt(handshake func(*comm.Comm) error) error {
 	}
 	var reconnectErrors []string
 	for _, address := range candidates {
-		conn, banner, ipaddr, capability, err := tcp.ConnectToTCPServerControlContext(c.stop.ctx, address, c.Options.RelayPassword, room)
+		attemptCtx := c.stop.ctx
+		cancelAttempt := func() {}
+		if len(candidates) > 1 {
+			attemptCtx, cancelAttempt = context.WithTimeout(c.stop.ctx, c.orderedCandidateDialTimeout())
+		}
+		conn, banner, ipaddr, capability, err := tcp.ConnectToTCPServerControlContext(attemptCtx, address, c.Options.RelayPassword, room)
+		cancelAttempt()
 		if err != nil {
 			reconnectErrors = append(reconnectErrors, fmt.Sprintf("%s: %v", address, err))
 			continue
@@ -1814,6 +1898,97 @@ func (c *Client) reconnectRelayAttempt(handshake func(*comm.Comm) error) error {
 	return fmt.Errorf("could not reconnect to any relay: %s", strings.Join(reconnectErrors, "; "))
 }
 
+func isPreHandshakeFailoverError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if _, ok := errors.AsType[pakeHandshakeError](err); ok {
+		return false
+	}
+	if _, ok := errors.AsType[incompatiblePakeVersionError](err); ok {
+		return false
+	}
+	msg := err.Error()
+	return !strings.Contains(msg, "local IP request arrived before PAKE authentication") &&
+		!strings.Contains(msg, "gracefully refusing using the public relay")
+}
+
+func rotateFailedCandidateLast(candidates []string, failed string) []string {
+	failed = normalizeRelayAddress(failed)
+	if failed == "" || len(candidates) <= 1 {
+		return candidates
+	}
+	rotated := make([]string, 0, len(candidates))
+	matched := false
+	for _, candidate := range candidates {
+		if normalizeRelayAddress(candidate) == failed {
+			matched = true
+			continue
+		}
+		rotated = append(rotated, candidate)
+	}
+	if matched {
+		rotated = append(rotated, failed)
+	}
+	return rotated
+}
+
+func (c *Client) connectAndAwaitSenderHandshake() (relayControlResult, error) {
+	candidates := c.controlRelayCandidates()
+	if len(candidates) <= 1 {
+		route, routeErr := c.connectRelayControl(candidates...)
+		if routeErr != nil {
+			return relayControlResult{}, fmt.Errorf("%w: could not connect to %s: %v", ErrRelayConnection, c.Options.RelayAddress, routeErr)
+		}
+		stopClose := context.AfterFunc(c.stop.ctx, route.connection.Close)
+		c.setExternalIPAndMarkReady(route.externalIP)
+		routeErr = c.senderWaitForHandshake(route.connection)
+		stopClose()
+		if routeErr != nil {
+			route.connection.Close()
+			return relayControlResult{}, routeErr
+		}
+		return route, nil
+	}
+
+	ordered := append([]string(nil), candidates...)
+	for failover := 0; ; failover++ {
+		select {
+		case <-c.senderRouteReady:
+			return relayControlResult{}, context.Canceled
+		default:
+		}
+		route, routeErr := c.connectRelayControlContext(c.stop.ctx, ordered...)
+		if routeErr != nil {
+			return relayControlResult{}, fmt.Errorf("%w: could not connect to %s: %v", ErrRelayConnection, strings.Join(ordered, ","), routeErr)
+		}
+		stopClose := context.AfterFunc(c.stop.ctx, route.connection.Close)
+		c.setExternalIPAndMarkReady(route.externalIP)
+		routeErr = c.senderWaitForHandshake(route.connection)
+		stopClose()
+		if routeErr == nil {
+			return route, nil
+		}
+		route.connection.Close()
+		if !isPreHandshakeFailoverError(routeErr) || c.ctxErr() != nil || failover >= maxReconnectAttempts {
+			return relayControlResult{}, routeErr
+		}
+		log.Debugf("relay %s disconnected before peer handshake (%v); failing over", route.address, c.redactError(routeErr))
+		ordered = rotateFailedCandidateLast(ordered, route.address)
+		delay := reconnectBackoff(failover + 1)
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-c.senderRouteReady:
+			timer.Stop()
+			return relayControlResult{}, context.Canceled
+		case <-c.stop.ctx.Done():
+			timer.Stop()
+			return relayControlResult{}, c.stop.ctx.Err()
+		}
+	}
+}
+
 func (c *Client) senderReconnectRelayAttempt(attempt int) error {
 	return c.reconnectRelayAttempt(c.senderWaitForHandshake)
 }
@@ -1842,19 +2017,19 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
 	c.FilesToTransfer = filesInfo
 	c.tailcat.transferBytes.Store(totalLogicalTransferSize(filesInfo))
 	c.startTailcatPreparation()
+	flags := &strings.Builder{}
+	if relayFlag := sendRelayFlagValue(&c.Options); relayFlag != "" {
+		flags.WriteString("--relay " + shellQuote(relayFlag) + " ")
+	}
+	if c.Options.RelayPassword != models.DEFAULT_PASSPHRASE {
+		flags.WriteString("--pass " + shellQuote(c.Options.RelayPassword) + " ")
+	}
 	hashResult := make(chan error, 1)
 	go func() {
 		prepareErr := c.sendCollectFiles(filesInfo)
 		c.finishFilePreparation(prepareErr)
 		hashResult <- prepareErr
 	}()
-	flags := &strings.Builder{}
-	if !c.Options.PublicRelay && c.Options.RelayAddress != models.DEFAULT_RELAY && !c.Options.OnlyLocal {
-		flags.WriteString("--relay " + shellQuote(c.Options.RelayAddress) + " ")
-	}
-	if c.Options.RelayPassword != models.DEFAULT_PASSPHRASE {
-		flags.WriteString("--pass " + shellQuote(c.Options.RelayPassword) + " ")
-	}
 	webURL := ""
 	if c.Options.Transport != TransportDERP {
 		webURL = webReceiveURL(c.Options.WebOrigin, c.Options.SharedSecret)
@@ -1900,9 +2075,8 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
 	if !c.Options.OnlyLocal {
 		go func() {
 			defer c.markExternalIPReady()
-			route, routeErr := c.connectRelayControl(c.Options.RelayAddress6, c.Options.RelayAddress)
+			route, routeErr := c.connectAndAwaitSenderHandshake()
 			if routeErr != nil {
-				routeErr = fmt.Errorf("%w: could not connect to %s: %v", ErrRelayConnection, c.Options.RelayAddress, routeErr)
 				log.Debug(routeErr)
 				errchan <- routeErr
 				return
@@ -1912,14 +2086,6 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
 			stopClose := context.AfterFunc(c.stop.ctx, route.connection.Close)
 			defer stopClose()
 			defer route.connection.Close()
-			// Preserve the public relay's observation before a direct route can
-			// switch the sender to its own loopback relay.
-			c.ExternalIP = route.externalIP
-			c.markExternalIPReady()
-			if routeErr = c.senderWaitForHandshake(route.connection); routeErr != nil {
-				errchan <- routeErr
-				return
-			}
 
 			c.setRelayControlRoute(route.address, route.capability, false)
 			c.setConnection(0, route.connection)
@@ -2084,6 +2250,7 @@ func (c *Client) Receive() (err error) {
 	if c.Options.OnlyLocal || c.Options.IP != "" {
 		c.Options.RelayAddress = ""
 		c.Options.RelayAddress6 = ""
+		c.Options.RelayPool = nil
 	}
 
 	if c.Options.IP != "" {
@@ -2101,11 +2268,12 @@ func (c *Client) Receive() (err error) {
 
 	c.setReceiveStatus(receiveStatusConnecting)
 	var route relayControlResult
+	candidates := c.controlRelayCandidates()
 	if !c.Options.DisableLocal && !isIPset {
 		log.Debug("racing peer discovery with the public relay")
-		route, usingLocal, err = c.connectReceiverRelayControl(c.Options.RelayAddress6, c.Options.RelayAddress)
+		route, usingLocal, err = c.connectReceiverRelayControl(candidates...)
 	} else {
-		route, err = c.connectRelayControl(c.Options.RelayAddress6, c.Options.RelayAddress)
+		route, err = c.connectRelayControl(candidates...)
 	}
 	if err != nil {
 		err = fmt.Errorf("could not connect to %s: %w", c.Options.RelayAddress, err)
@@ -2366,34 +2534,53 @@ func (c *Client) transfer() (err error) {
 		data []byte
 		err  error
 	}
-	frames := make(chan controlResult)
-	readRequests := make(chan struct{})
-	readPending := false
-	readerStop := make(chan struct{})
-	readerDone := make(chan struct{})
-	go func() {
-		defer close(readerDone)
-		for {
-			select {
-			case <-readRequests:
-			case <-readerStop:
-				return
+	startControlReader := func(ctrl *comm.Comm) (<-chan controlResult, chan<- struct{}, func()) {
+		ch := make(chan controlResult)
+		req := make(chan struct{})
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		var stopOnce sync.Once
+		go func() {
+			defer close(done)
+			for {
+				select {
+				case <-req:
+				case <-stop:
+					return
+				}
+				data, receiveErr := ctrl.Receive()
+				if receiveErr != nil && !c.canFailoverControlMidSession(attempt) {
+					cancelAttempt(transferDisconnectError{err: receiveErr})
+				}
+				select {
+				case ch <- controlResult{data, receiveErr}:
+				case <-stop:
+					return
+				}
+				if receiveErr != nil {
+					return
+				}
 			}
-			data, receiveErr := attempt.control.Receive()
-			if receiveErr != nil {
-				cancelAttempt(transferDisconnectError{err: receiveErr})
-			}
-			select {
-			case frames <- controlResult{data, receiveErr}:
-			case <-readerStop:
-				return
-			}
-			if receiveErr != nil {
-				return
-			}
+		}()
+		stopFn := func() {
+			stopOnce.Do(func() {
+				close(stop)
+				if ctrl != nil {
+					ctrl.Close()
+				}
+				<-done
+			})
 		}
-	}()
-	defer func() { close(readerStop); attempt.control.Close(); <-readerDone }()
+		return ch, req, stopFn
+	}
+
+	currentCtrlAddr, _ := c.currentRelayControlRoute()
+	currentCtrlAddr = normalizeRelayAddress(currentCtrlAddr)
+	failedCtrlAddrs := make(map[string]struct{})
+	ctrlEpoch := 0
+	frames, readRequests, stopControlReader := startControlReader(attempt.getControl())
+	readPending := false
+	defer func() { stopControlReader(); attempt.closeControl() }()
 	// The control owner serializes both peer messages and bundle worker results.
 controlLoop:
 	for {
@@ -2428,6 +2615,26 @@ controlLoop:
 			err = c.stop.ctx.Err()
 		}
 		if err != nil {
+			if c.canFailoverControlMidSession(attempt) {
+				stopControlReader()
+				if currentCtrlAddr != "" {
+					failedCtrlAddrs[currentCtrlAddr] = struct{}{}
+				}
+				ctrlEpoch++
+				if newConn, newAddr, failoverErr := c.failoverControlMidSession(attempt, failedCtrlAddrs, ctrlEpoch); failoverErr == nil {
+					currentCtrlAddr = normalizeRelayAddress(newAddr)
+					frames, readRequests, stopControlReader = startControlReader(newConn)
+					readPending = false
+					err = nil
+					if syncErr := c.sendControlSync(attempt); syncErr != nil {
+						log.Debugf("initial control-sync send failed: %v", c.redactError(syncErr))
+					}
+					continue controlLoop
+				} else {
+					log.Debugf("mid-session control failover unsuccessful: %v", c.redactError(failoverErr))
+				}
+				cancelAttempt(transferDisconnectError{err: err})
+			}
 			log.Debugf("got error receiving: %v", c.redactError(err))
 			if ctxErr := c.ctxErr(); ctxErr != nil {
 				err = ctxErr
@@ -2836,6 +3043,9 @@ func (c *Client) processMessagePake(m message.Message, attempt *transferAttemptS
 	c.peerChunkedFileInfo = supportsFeature(m.Features, chunkedFileInfoFeature)
 	c.peerStagedTransport = supportsFeature(m.Features, stagedTransportFeature)
 	c.peerImplicitTailcatReady = supportsFeature(m.Features, implicitTailcatReadyFeature)
+	c.peerMultipathRelay = supportsFeature(m.Features, multipathRelayFeature)
+	c.peerMultipathActive = supportsFeature(m.Features, multipathRelayActiveFeature)
+	c.peerControlFailover = supportsFeature(m.Features, controlFailoverFeature)
 	c.bundles.peerHandshake = supportsFeature(m.Features, bundle.Feature)
 	c.bundles.peerNative = c.bundles.peerHandshake && supportsFeature(m.Features, bundle.NativeFeature)
 	if c.pakeConfirmationPending || c.Key != nil {
@@ -2973,6 +3183,14 @@ func (c *Client) processMessagePakeConfirm(m message.Message, attempt *transferA
 }
 
 func (c *Client) activateRelayDataChannels(attempt *transferAttemptState) (err error) {
+	if c.multipathEligible() {
+		return c.activateMultipathRelaySender(attempt)
+	}
+	if !c.Options.IsSender && c.peerMultipathActive && c.peerMultipathRelay {
+		// Receiver waits on the control loop for TypeMultipathOffer when the sender
+		// announced active multipath relay negotiation during PAKE.
+		return nil
+	}
 	limit := min(len(c.Options.RelayPorts), 8)
 	indices := make([]int, limit)
 	for i := range indices {
@@ -3194,6 +3412,19 @@ func (c *Client) processMessage(payload []byte, attempt *transferAttemptState) (
 		err = c.processRelayStandby(attempt)
 	case message.TypeRelayRamp:
 		err = c.processRelayRamp(attempt)
+	case message.TypeMultipathOffer:
+		err = c.processMultipathOffer(m, attempt)
+	case message.TypeMultipathReady:
+		err = c.processMultipathReady(m, attempt)
+	case message.TypeMultipathPathDrop:
+		err = c.processMultipathPathDrop(m, attempt)
+	case message.TypeMultipathAck:
+		err = c.processMultipathAck(m)
+	case message.TypeControlSync:
+		done, err = c.processControlSync(m, attempt)
+		if done {
+			return
+		}
 	case message.TypeRecipientReady:
 		var remoteFile RemoteFileRequest
 		err = json.Unmarshal(m.Bytes, &remoteFile)
@@ -3243,16 +3474,7 @@ func (c *Client) processMessage(payload []byte, attempt *transferAttemptState) (
 			}
 		}
 	case message.TypeCloseSender:
-		c.finishProgress()
-		log.Debug("close-sender received...")
-		c.updateLifecycle(func(state *transferLifecycle) {
-			state.FileTransferred = false
-			state.RecipientRequested = false
-		})
-		log.Debug("sending close-recipient")
-		err = message.Send(c.connection(0), c.Key, message.Message{
-			Type: message.TypeCloseRecipient,
-		})
+		err = c.handleSenderCloseRequest(attempt)
 	case message.TypeCloseRecipient:
 		c.updateLifecycle(func(state *transferLifecycle) {
 			state.FileTransferred = false
@@ -3404,6 +3626,10 @@ func (c *Client) recipientGetFileReady(finished bool) (err error) {
 		if err != nil {
 			return
 		}
+		c.receiveMutex.Lock()
+		c.receiveChunks = nil
+		c.receiveAckBatch = nil
+		c.receiveMutex.Unlock()
 		c.updateLifecycle(func(state *transferLifecycle) { state.Successful = true })
 		c.tailcat.terminal.Store(true)
 		c.FilesHasFinished[c.FilesToTransferCurrentNum] = struct{}{}
@@ -3416,6 +3642,11 @@ func (c *Client) recipientGetFileReady(finished bool) (err error) {
 		c.TotalSent = 0
 		c.TotalChunksTransferred = 0
 		c.CurrentFileIsClosed = false
+		c.receiveChunks = newReceiveChunkTracker(
+			c.FilesToTransfer[c.FilesToTransferCurrentNum].Size,
+			int64(models.TCP_BUFFER_SIZE/2),
+		)
+		c.receiveAckBatch = c.receiveAckBatch[:0]
 	}
 	c.receiveMutex.Unlock()
 	if err != nil {
@@ -3752,13 +3983,26 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 	log.Tracef("%d receiving data", i)
 	var receiveBuffer []byte
 	var decompressedBuffer []byte
+	pathID, _ := attempt.pathIDForConn(dataConn)
+	isolateBadPath := func(err error, notifyPeer bool) bool {
+		if pathID == "" || c.ctxErr() != nil || c.lifecycleSnapshot().Successful || (attempt.ctx != nil && attempt.ctx.Err() != nil) {
+			return false
+		}
+		return c.isolateMultipathPath(attempt, pathID, err.Error(), notifyPeer) > 0
+	}
 	for {
 		data, err := dataConn.ReceiveInto(receiveBuffer)
 		if err != nil {
 			if c.selectedDataTransport.Load() == selectedTransportTailcat && c.tailcat.terminal.Load() && tailcattransport.IsExpectedClose(err) {
 				return
 			}
-			if c.ctxErr() == nil {
+			if isolateBadPath(err, true) {
+				return
+			}
+			if c.ctxErr() == nil && !c.lifecycleSnapshot().Successful {
+				if pathID != "" && attempt.ctx != nil && attempt.ctx.Err() != nil {
+					return
+				}
 				if c.activeTransferStarted() {
 					attempt.report(transferDisconnectError{err: err})
 				} else if c.selectedDataTransport.Load() == selectedTransportTailcat {
@@ -3779,6 +4023,9 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 		}
 		data, err = crypt.DecryptAEADInPlace(data, c.dataAEAD)
 		if err != nil {
+			if isolateBadPath(fmt.Errorf("aead verify failed: %w", err), true) {
+				return
+			}
 			attempt.report(err)
 			return
 		}
@@ -3801,13 +4048,20 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 		if c.currentFileUsesCompression() {
 			data, err = compress.DecompressTo(decompressedBuffer, data, maxDecompressedChunkSize)
 			if err != nil {
+				if isolateBadPath(fmt.Errorf("decompress failed: %w", err), true) {
+					return
+				}
 				attempt.report(fmt.Errorf("decompress data chunk: %w", err))
 				return
 			}
 			decompressedBuffer = data
 		}
 		if len(data) < 9 || len(data) > maxDecompressedChunkSize {
-			attempt.report(fmt.Errorf("invalid data chunk size: %d", len(data)))
+			sizeErr := fmt.Errorf("invalid data chunk size: %d", len(data))
+			if isolateBadPath(sizeErr, true) {
+				return
+			}
+			attempt.report(sizeErr)
 			return
 		}
 
@@ -3815,7 +4069,11 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 		position := binary.LittleEndian.Uint64(data[:8])
 		fileSize := c.FilesToTransfer[c.FilesToTransferCurrentNum].Size
 		if err = chunkFits(fileSize, position, len(data)-8); err != nil {
-			attempt.report(fmt.Errorf("invalid data chunk bounds: %w", err))
+			boundsErr := fmt.Errorf("invalid data chunk bounds: %w", err)
+			if isolateBadPath(boundsErr, true) {
+				return
+			}
+			attempt.report(boundsErr)
 			return
 		}
 		positionInt64 := int64(position)
@@ -3825,6 +4083,11 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 			c.receiveMutex.Unlock()
 			log.Tracef("was closed %d", i)
 			return
+		}
+		if c.receiveChunks != nil && c.receiveChunks.has(positionInt64) {
+			c.receiveMutex.Unlock()
+			log.Tracef("ignoring duplicate chunk at %d", positionInt64)
+			continue
 		}
 		if err := c.ctxErr(); err != nil {
 			c.CurrentFileIsClosed = true
@@ -3860,16 +4123,42 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 			c.receiveMutex.Unlock()
 			return
 		}
-		c.TotalSent += int64(len(data[8:]))
+		if c.receiveChunks == nil {
+			c.receiveChunks = newReceiveChunkTracker(fileSize, int64(models.TCP_BUFFER_SIZE/2))
+		}
+		if !c.receiveChunks.mark(positionInt64) {
+			c.receiveMutex.Unlock()
+			log.Tracef("ignoring duplicate chunk at %d", positionInt64)
+			continue
+		}
+		chunkBytes := int64(len(data[8:]))
+		c.TotalSent += chunkBytes
 		c.TotalChunksTransferred++
-		finished := c.TotalChunksTransferred == c.CurrentFileChunkCount ||
-			c.TotalSent == c.FilesToTransfer[c.FilesToTransferCurrentNum].Size
+		finished := c.TotalChunksTransferred == c.CurrentFileChunkCount
+		if c.CurrentFileChunkCount == 0 && len(c.CurrentFileChunkRanges) == 0 {
+			finished = c.TotalSent == fileSize
+		}
 		if finished {
 			c.CurrentFileIsClosed = true
 		}
+		var ackBatch []int64
+		if attempt.hasMultipathPaths() && c.peerMultipathRelay {
+			if !finished {
+				c.receiveAckBatch = append(c.receiveAckBatch, positionInt64)
+				if len(c.receiveAckBatch) >= multipathAckBatchSize {
+					ackBatch = c.receiveAckBatch
+					c.receiveAckBatch = nil
+				}
+			} else {
+				c.receiveAckBatch = nil
+			}
+		}
 		c.receiveMutex.Unlock()
 
-		c.addProgress(int64(len(data[8:])))
+		c.addProgress(chunkBytes)
+		if len(ackBatch) > 0 {
+			c.sendMultipathAck(ackBatch)
+		}
 		if finished {
 			log.Debug("finished receiving!")
 			if err = receiveFile.Close(); err != nil {
@@ -3910,6 +4199,10 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 			})
 			if err != nil {
 				if c.ctxErr() == nil {
+					if c.canFailoverControlMidSession(attempt) {
+						log.Debugf("close-sender send deferred pending control failover: %v", err)
+						return
+					}
 					attempt.report(transferDisconnectError{err: err})
 				}
 				return
@@ -3943,6 +4236,7 @@ func (c *Client) sendData(i int, dataConn *comm.Comm, fread *os.File, queue *req
 		log.Debugf("finished with %d", i)
 	}()
 
+	pathID, _ := attempt.pathIDForConn(dataConn)
 	chunkSize := int64(models.TCP_BUFFER_SIZE / 2)
 	payload := make([]byte, 8+chunkSize)
 	var encryptedBuffer []byte
@@ -3955,7 +4249,7 @@ func (c *Client) sendData(i int, dataConn *comm.Comm, fread *os.File, queue *req
 		if attempt.ctx != nil && attempt.ctx.Err() != nil {
 			return
 		}
-		readingPos, ok := queue.claim()
+		readingPos, ok := queue.ClaimForPath(pathID)
 		if !ok {
 			return
 		}
@@ -4004,6 +4298,14 @@ func (c *Client) sendData(i int, dataConn *comm.Comm, fread *os.File, queue *req
 			}
 			encryptedBuffer = dataToSend
 			if err = dataConn.Send(dataToSend); err != nil {
+				if pathID != "" {
+					remaining := queue.DropPath(pathID)
+					c.isolateMultipathPath(attempt, pathID, err.Error(), true)
+					if remaining == 0 && c.ctxErr() == nil {
+						attempt.report(transferDisconnectError{err: err})
+					}
+					return
+				}
 				if c.ctxErr() == nil {
 					attempt.report(transferDisconnectError{err: err})
 				}
@@ -4017,7 +4319,7 @@ func (c *Client) sendData(i int, dataConn *comm.Comm, fread *os.File, queue *req
 			c.mutex.Lock()
 			c.TotalSent += int64(n)
 			c.mutex.Unlock()
-			queue.complete()
+			queue.CompleteSend(pathID, readingPos)
 		}
 
 		if errRead != nil {
