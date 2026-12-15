@@ -29,3 +29,7 @@ go test -v -run "TestWithRelayBandwidthLimitValidation|TestTokenBucketRateLimit"
 # Chạy benchmark buffer pool
 go test -bench=BenchmarkPipe -benchmem -run=^$ ./src/tcp/...
 ```
+
+## 4. Giới hạn hiện tại & Hướng phát triển
+- Giới hạn hiện tại áp dụng **độc lập theo từng room** (mỗi room có một bucket riêng), chưa có bucket tổng (global) cho toàn bộ server. Nếu có $N$ room chạy song song, tổng băng thông tối đa có thể đạt $N \times \text{limit}$.
+

@@ -222,6 +222,7 @@ func TestHeavyRoomDoesNotBlockLightRoom(t *testing.T) {
 		require.NoError(t, res.err)
 		if res.name == "heavy" {
 			require.GreaterOrEqual(t, res.elapsed, 3500*time.Millisecond)
+			require.Less(t, res.elapsed, 6*time.Second)
 		} else {
 			require.Less(t, res.elapsed, 1*time.Second)
 		}
