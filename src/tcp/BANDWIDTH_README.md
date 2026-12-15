@@ -11,6 +11,7 @@ Tài liệu ngắn gọn giải thích những thay đổi trên nhánh `feat/re
    - Thêm `pipeBufferPool` và `copyWithBuffer` để dùng lại buffer 32KB thay vì cấp phát mới mỗi lần gọi `copyWithProtocolObservation` hoặc copy có rate limit.
 2. **Token Bucket Rate Limiter** — [`src/tcp/bandwidth.go`](bandwidth.go)
    - Cài đặt `tokenBucket` (thread-safe) và `rateLimitedReader` để giới hạn tốc độ đọc theo `bytes/sec`.
+   - Hai chiều trong cùng một room dùng chung một bucket (giới hạn tổng băng thông trung bình dài hạn của room, với burst mặc định `32KB`).
 3. **Cấu hình trên Relay Server** — [`src/tcp/options.go`](options.go), [`src/tcp/tcp.go`](tcp.go)
    - Thêm `WithRelayBandwidthLimit(bytesPerSec int64)` (mặc định `0` = không giới hạn).
    - Khi `relayBandwidthLimit > 0`, `pipeWithProtocolAndLimit` bọc luồng đọc bằng `rateLimitedReader` + `copyWithBuffer`. Khi `= 0`, giữ nguyên `io.Copy` mặc định.
