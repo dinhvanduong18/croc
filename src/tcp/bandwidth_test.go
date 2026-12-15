@@ -2,6 +2,7 @@ package tcp
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -121,12 +122,12 @@ func TestMultipleRoomsFairness(t *testing.T) {
 			return elapsed, writeErr
 		}
 		if !bytes.Equal(payload, received) {
-			return elapsed, io.ErrUnexpectedEOF
+			return elapsed, fmt.Errorf("payload mismatch")
 		}
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):
-			return elapsed, io.ErrShortWrite
+			return elapsed, fmt.Errorf("pipe did not finish in time")
 		}
 		return elapsed, nil
 	}
@@ -148,6 +149,82 @@ func TestMultipleRoomsFairness(t *testing.T) {
 		require.NoError(t, res.err)
 		require.GreaterOrEqual(t, res.elapsed, 1500*time.Millisecond)
 		require.Less(t, res.elapsed, 3500*time.Millisecond)
+	}
+}
+
+func TestHeavyRoomDoesNotBlockLightRoom(t *testing.T) {
+	const limitBytesPerSec = 256 * 1024 // 256 KB/s per room
+
+	runRoom := func(payloadSize int) (time.Duration, error) {
+		client1, relay1 := net.Pipe()
+		relay2, client2 := net.Pipe()
+		defer client1.Close()
+		defer client2.Close()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			pipeWithProtocolAndLimit(relay1, relay2, nil, limitBytesPerSec)
+			_ = relay1.Close()
+			_ = relay2.Close()
+		}()
+
+		payload := bytes.Repeat([]byte("H"), payloadSize)
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := client1.Write(payload)
+			_ = client1.Close()
+			errCh <- err
+		}()
+
+		start := time.Now()
+		received, err := io.ReadAll(client2)
+		elapsed := time.Since(start)
+		if err != nil {
+			return elapsed, err
+		}
+		if writeErr := <-errCh; writeErr != nil {
+			return elapsed, writeErr
+		}
+		if !bytes.Equal(payload, received) {
+			return elapsed, fmt.Errorf("payload mismatch")
+		}
+		select {
+		case <-done:
+		case <-time.After(8 * time.Second):
+			return elapsed, fmt.Errorf("pipe did not finish in time")
+		}
+		return elapsed, nil
+	}
+
+	type roomResult struct {
+		name    string
+		elapsed time.Duration
+		err     error
+	}
+	resCh := make(chan roomResult, 2)
+
+	// Room A (heavy): 1 MB at 256 KB/s -> ~3.8s
+	go func() {
+		d, err := runRoom(1024 * 1024)
+		resCh <- roomResult{name: "heavy", elapsed: d, err: err}
+	}()
+
+	// Room B (light): 64 KB started while Room A is running -> < 1s
+	time.Sleep(100 * time.Millisecond)
+	go func() {
+		d, err := runRoom(64 * 1024)
+		resCh <- roomResult{name: "light", elapsed: d, err: err}
+	}()
+
+	for range 2 {
+		res := <-resCh
+		require.NoError(t, res.err)
+		if res.name == "heavy" {
+			require.GreaterOrEqual(t, res.elapsed, 3500*time.Millisecond)
+		} else {
+			require.Less(t, res.elapsed, 1*time.Second)
+		}
 	}
 }
 
