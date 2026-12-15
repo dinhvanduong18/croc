@@ -86,6 +86,49 @@ func TestPipeWithProtocolAndLimit(t *testing.T) {
 	}
 }
 
+func TestPipeWithProtocolAndLimitWithCallback(t *testing.T) {
+	const limitBytesPerSec = 256 * 1024 // 256 KB/s
+	const payloadSize = 512 * 1024      // 512 KB
+
+	client1, relay1 := net.Pipe()
+	relay2, client2 := net.Pipe()
+	defer client1.Close()
+	defer client2.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pipeWithProtocolAndLimit(relay1, relay2, func(RoomProtocol) {}, limitBytesPerSec)
+		_ = relay1.Close()
+		_ = relay2.Close()
+	}()
+
+	payload := bytes.Repeat([]byte("D"), payloadSize)
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := client1.Write(payload)
+		_ = client1.Close()
+		errCh <- err
+	}()
+
+	start := time.Now()
+	received, err := io.ReadAll(client2)
+	elapsed := time.Since(start)
+
+	require.NoError(t, err)
+	require.NoError(t, <-errCh)
+	require.Equal(t, payload, received)
+	require.GreaterOrEqual(t, elapsed, 1500*time.Millisecond)
+	require.Less(t, elapsed, 3*time.Second)
+	_ = relay1.Close()
+	_ = relay2.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("pipeWithProtocolAndLimit with callback timed out")
+	}
+}
+
 func TestMultipleRoomsFairness(t *testing.T) {
 	const limitBytesPerSec = 256 * 1024 // 256 KB/s per room
 	const payloadSize = 512 * 1024      // 512 KB
