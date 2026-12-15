@@ -78,7 +78,77 @@ func TestPipeWithProtocolAndLimit(t *testing.T) {
 	require.Less(t, elapsed, 3*time.Second)
 	_ = relay1.Close()
 	_ = relay2.Close()
-	<-done
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("pipeWithProtocolAndLimit timed out")
+	}
+}
+
+func TestMultipleRoomsFairness(t *testing.T) {
+	const limitBytesPerSec = 256 * 1024 // 256 KB/s per room
+	const payloadSize = 512 * 1024      // 512 KB
+
+	runRoom := func() (time.Duration, error) {
+		client1, relay1 := net.Pipe()
+		relay2, client2 := net.Pipe()
+		defer client1.Close()
+		defer client2.Close()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			pipeWithProtocolAndLimit(relay1, relay2, nil, limitBytesPerSec)
+			_ = relay1.Close()
+			_ = relay2.Close()
+		}()
+
+		payload := bytes.Repeat([]byte("R"), payloadSize)
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := client1.Write(payload)
+			_ = client1.Close()
+			errCh <- err
+		}()
+
+		start := time.Now()
+		received, err := io.ReadAll(client2)
+		elapsed := time.Since(start)
+		if err != nil {
+			return elapsed, err
+		}
+		if writeErr := <-errCh; writeErr != nil {
+			return elapsed, writeErr
+		}
+		if !bytes.Equal(payload, received) {
+			return elapsed, io.ErrUnexpectedEOF
+		}
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			return elapsed, io.ErrShortWrite
+		}
+		return elapsed, nil
+	}
+
+	type result struct {
+		elapsed time.Duration
+		err     error
+	}
+	resCh := make(chan result, 2)
+	for range 2 {
+		go func() {
+			d, err := runRoom()
+			resCh <- result{elapsed: d, err: err}
+		}()
+	}
+
+	for range 2 {
+		res := <-resCh
+		require.NoError(t, res.err)
+		require.GreaterOrEqual(t, res.elapsed, 1500*time.Millisecond)
+		require.Less(t, res.elapsed, 3500*time.Millisecond)
+	}
 }
 
 type plainReader struct{ io.Reader }
