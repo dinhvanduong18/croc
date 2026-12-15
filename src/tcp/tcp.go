@@ -696,6 +696,19 @@ func pipe(conn1 net.Conn, conn2 net.Conn) {
 
 const relayProtocolMessageLimit = 64 * 1024
 
+var pipeBufferPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 32*1024)
+		return &buf
+	},
+}
+
+func copyWithBuffer(dst io.Writer, src io.Reader) (int64, error) {
+	bufPtr := pipeBufferPool.Get().(*[]byte)
+	defer pipeBufferPool.Put(bufPtr)
+	return io.CopyBuffer(dst, src, *bufPtr)
+}
+
 type firstFrameObserver struct {
 	buffer   []byte
 	expected int
@@ -753,7 +766,9 @@ func observedRoomProtocol(payload []byte) (RoomProtocol, bool) {
 
 func copyWithProtocolObservation(dst, src net.Conn, onFrame func([]byte)) error {
 	observer := &firstFrameObserver{onFrame: onFrame}
-	buffer := make([]byte, 32*1024)
+	bufPtr := pipeBufferPool.Get().(*[]byte)
+	buffer := *bufPtr
+	defer pipeBufferPool.Put(bufPtr)
 	for !observer.done {
 		n, readErr := src.Read(buffer)
 		if n > 0 {
