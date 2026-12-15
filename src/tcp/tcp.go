@@ -47,6 +47,7 @@ type server struct {
 	joinLimitWindow               time.Duration
 	admissionLimits               *admissionLimiter
 	fastAdmission                 *RelayCapabilitySet
+	relayBandwidthLimit           int64
 
 	// stopRoomCleanup chan struct{}
 	// replaced by stop ctx.go
@@ -660,7 +661,7 @@ func (s *server) clientCommunication(c *comm.Comm, handshake handshakeResult) (r
 	// start piping
 	go func(com1, com2 *comm.Comm, wg *sync.WaitGroup) {
 		log.Debug("starting pipes")
-		pipeWithProtocol(com1.Connection(), com2.Connection(), s.roomProtocol)
+		pipeWithProtocolAndLimit(com1.Connection(), com2.Connection(), s.roomProtocol, s.relayBandwidthLimit)
 		wg.Done()
 		log.Debug("done piping")
 	}(otherConnection, c, &wg)
@@ -799,12 +800,24 @@ func copyWithProtocolObservation(dst, src net.Conn, onFrame func([]byte)) error 
 }
 
 func pipeWithProtocol(conn1 net.Conn, conn2 net.Conn, callback func(RoomProtocol)) {
+	pipeWithProtocolAndLimit(conn1, conn2, callback, 0)
+}
+
+func pipeWithProtocolAndLimit(conn1 net.Conn, conn2 net.Conn, callback func(RoomProtocol), bandwidthLimit int64) {
 	copyDone := make(chan error, 2)
 	var reportOnce sync.Once
+	var limiter *tokenBucket
+	if bandwidthLimit > 0 {
+		limiter = newTokenBucket(bandwidthLimit)
+	}
 	copyDirection := func(dst, src net.Conn) {
 		var err error
 		if callback == nil {
-			_, err = io.Copy(dst, src)
+			if limiter != nil {
+				_, err = copyWithBuffer(dst, newRateLimitedReader(src, limiter))
+			} else {
+				_, err = io.Copy(dst, src)
+			}
 		} else {
 			err = copyWithProtocolObservation(dst, src, func(payload []byte) {
 				protocol, ok := observedRoomProtocol(payload)
