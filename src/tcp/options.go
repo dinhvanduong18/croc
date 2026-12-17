@@ -51,6 +51,18 @@ func WithMaxRoomsOpen(maxRoomsOpen int) serverOptsFunc {
 	}
 }
 
+// WithRelayBandwidthLimit sets the maximum relay transfer rate per room in bytes per second.
+// A value of 0 disables bandwidth limiting.
+func WithRelayBandwidthLimit(bytesPerSec int64) serverOptsFunc {
+	return func(s *server) error {
+		if bytesPerSec < 0 {
+			return fmt.Errorf("relay bandwidth limit must be non-negative")
+		}
+		s.relayBandwidthLimit = bytesPerSec
+		return nil
+	}
+}
+
 // WithMaxPendingHandshakes sets the maximum number of connections that may be
 // performing the initial relay handshake at the same time.
 func WithMaxPendingHandshakes(maxPendingHandshakes int) serverOptsFunc {

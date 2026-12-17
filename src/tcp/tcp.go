@@ -47,6 +47,7 @@ type server struct {
 	joinLimitWindow               time.Duration
 	admissionLimits               *admissionLimiter
 	fastAdmission                 *RelayCapabilitySet
+	relayBandwidthLimit           int64
 
 	// stopRoomCleanup chan struct{}
 	// replaced by stop ctx.go
@@ -660,7 +661,7 @@ func (s *server) clientCommunication(c *comm.Comm, handshake handshakeResult) (r
 	// start piping
 	go func(com1, com2 *comm.Comm, wg *sync.WaitGroup) {
 		log.Debug("starting pipes")
-		pipeWithProtocol(com1.Connection(), com2.Connection(), s.roomProtocol)
+		pipeWithProtocolAndLimit(com1.Connection(), com2.Connection(), s.roomProtocol, s.relayBandwidthLimit)
 		wg.Done()
 		log.Debug("done piping")
 	}(otherConnection, c, &wg)
@@ -695,6 +696,19 @@ func pipe(conn1 net.Conn, conn2 net.Conn) {
 }
 
 const relayProtocolMessageLimit = 64 * 1024
+
+var pipeBufferPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 32*1024)
+		return &buf
+	},
+}
+
+func copyWithBuffer(dst io.Writer, src io.Reader) (int64, error) {
+	bufPtr := pipeBufferPool.Get().(*[]byte)
+	defer pipeBufferPool.Put(bufPtr)
+	return io.CopyBuffer(dst, src, *bufPtr)
+}
 
 type firstFrameObserver struct {
 	buffer   []byte
@@ -751,11 +765,17 @@ func observedRoomProtocol(payload []byte) (RoomProtocol, bool) {
 	return RoomProtocolSSH, true
 }
 
-func copyWithProtocolObservation(dst, src net.Conn, onFrame func([]byte)) error {
+func copyWithProtocolObservation(dst, src net.Conn, onFrame func([]byte), limiter *tokenBucket) error {
 	observer := &firstFrameObserver{onFrame: onFrame}
-	buffer := make([]byte, 32*1024)
+	bufPtr := pipeBufferPool.Get().(*[]byte)
+	buffer := *bufPtr
+	defer pipeBufferPool.Put(bufPtr)
+	var reader io.Reader = src
+	if limiter != nil {
+		reader = newRateLimitedReader(src, limiter)
+	}
 	for !observer.done {
-		n, readErr := src.Read(buffer)
+		n, readErr := reader.Read(buffer)
 		if n > 0 {
 			_, _ = observer.Write(buffer[:n])
 			remaining := buffer[:n]
@@ -777,26 +797,41 @@ func copyWithProtocolObservation(dst, src net.Conn, onFrame func([]byte)) error 
 			return readErr
 		}
 	}
-	// Resume the normal net.Conn copy path after the first frame so long-lived
-	// transfers can still use the platform's optimized socket forwarding.
+	// Resume the normal copy path after the first frame.
+	if limiter != nil {
+		_, err := copyWithBuffer(dst, reader)
+		return err
+	}
 	_, err := io.Copy(dst, src)
 	return err
 }
 
 func pipeWithProtocol(conn1 net.Conn, conn2 net.Conn, callback func(RoomProtocol)) {
+	pipeWithProtocolAndLimit(conn1, conn2, callback, 0)
+}
+
+func pipeWithProtocolAndLimit(conn1 net.Conn, conn2 net.Conn, callback func(RoomProtocol), bandwidthLimit int64) {
 	copyDone := make(chan error, 2)
 	var reportOnce sync.Once
+	var limiter *tokenBucket
+	if bandwidthLimit > 0 {
+		limiter = newTokenBucket(bandwidthLimit)
+	}
 	copyDirection := func(dst, src net.Conn) {
 		var err error
 		if callback == nil {
-			_, err = io.Copy(dst, src)
+			if limiter != nil {
+				_, err = copyWithBuffer(dst, newRateLimitedReader(src, limiter))
+			} else {
+				_, err = io.Copy(dst, src)
+			}
 		} else {
 			err = copyWithProtocolObservation(dst, src, func(payload []byte) {
 				protocol, ok := observedRoomProtocol(payload)
 				if ok {
 					reportOnce.Do(func() { callback(protocol) })
 				}
-			})
+			}, limiter)
 		}
 		copyDone <- err
 	}
