@@ -1,9 +1,8 @@
 <p align="center">
   <a href="https://getcroc.com"><img src="web/src/assets/croc.jpg" width="408px" border="0" alt="croc"></a>
   <br>
-  <a href="https://github.com/schollz/croc/releases/latest"><img src="https://img.shields.io/github/v/release/schollz/croc" alt="Version"></a>
-  <a href="https://github.com/schollz/croc/actions/workflows/ci.yml"><img src="https://github.com/schollz/croc/actions/workflows/ci.yml/badge.svg" alt="Build Status"></a>
-  <a href="https://github.com/sponsors/schollz"><img alt="GitHub Sponsors" src="https://img.shields.io/github/sponsors/schollz"></a>
+  <a href="https://github.com/dinhvanduong18/croc/releases/latest"><img src="https://img.shields.io/github/v/release/dinhvanduong18/croc" alt="Version"></a>
+  <a href="https://github.com/dinhvanduong18/croc/actions/workflows/ci.yml"><img src="https://github.com/dinhvanduong18/croc/actions/workflows/ci.yml/badge.svg" alt="Build Status"></a>
 </p>
 <p align="center">
   <strong>This project’s future depends on community support. <a href="https://github.com/sponsors/schollz">Become a sponsor today</a>.</strong>
@@ -11,6 +10,10 @@
 
 
 ## About
+
+This fork focuses on peer-to-peer transfer with an encrypted relay fallback.
+See [the network architecture](docs/ARCHITECTURE.md) and [relay operations
+guide](docs/RELAY_OPERATIONS.md) for the project direction.
 
 `croc` is a tool that allows any two computers to simply and securely transfer files and folders. AFAIK, _croc_ is the only CLI file-transfer tool that does **all** of the following:
 
